@@ -58,7 +58,15 @@ def classify_weapon_id(item_def_idx: int) -> int:
 def classify_weapon_name(name: str) -> tuple[int, bool]:
     """Map CS2 `active_weapon_name` string to `(weapon_class, is_silenced)`."""
     low = name.lower()
-    is_silenced = ("silencer" in low) or ("m4a1_s" in low) or ("usp_s" in low) or ("mp5sd" in low)
+    is_silenced = (
+        ("silencer" in low)
+        or ("m4a1_s" in low)
+        or ("m4a1-s" in low)
+        or ("usp_s" in low)
+        or ("usp-s" in low)
+        or ("mp5sd" in low)
+        or ("mp5-sd" in low)
+    )
     if "c4" in low:
         return WEAPON_CLASS_C4, False
     if any(g in low for g in ("flash", "hegrenade", "smoke", "molotov", "incgrenade", "decoy")):

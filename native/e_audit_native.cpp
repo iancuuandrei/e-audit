@@ -307,12 +307,13 @@ EAUDIT_API void e_audit_team_potentials_round(
     const int32_t sn_s = sound_offsets[t];
     const int32_t sn_e = sound_offsets[t + 1];
 
-    // Precompute per-teammate forward unit vectors
-    double fwd_x[10], fwd_y[10];
+    // Precompute per-teammate forward unit vectors (dynamic size — safe even if k_team > 10!)
+    const size_t kt = static_cast<size_t>(std::max<int32_t>(0, k_team));
+    std::vector<double> fwd_x(kt, 0.0), fwd_y(kt, 0.0);
     for (int32_t k = 0; k < k_team; ++k) {
       const double yaw_rad = static_cast<double>(team_yaws_deg[t * k_team + k]) * (kPi / 180.0);
-      fwd_x[k] = std::cos(yaw_rad);
-      fwd_y[k] = std::sin(yaw_rad);
+      fwd_x[static_cast<size_t>(k)] = std::cos(yaw_rad);
+      fwd_y[static_cast<size_t>(k)] = std::sin(yaw_rad);
     }
 
     // Precompute max audibility prob per sound at step t across alive teammates
@@ -594,6 +595,7 @@ EAUDIT_API void e_audit_occluded_align_scores(
       const double rx = static_cast<double>(traj[3 * t + 0] - player_pos[3 * t + 0]);
       const double ry = static_cast<double>(traj[3 * t + 1] - player_pos[3 * t + 1]);
       const double rz = static_cast<double>(traj[3 * t + 2] - player_pos[3 * t + 2]);
+      if (!std::isfinite(rx) || !std::isfinite(ry) || !std::isfinite(rz)) continue;
       const double dist = std::max(1.0, std::sqrt(rx * rx + ry * ry + rz * rz));
       const double cos_a = clamp_val(
           (rx * fwd_x[static_cast<size_t>(t)] + ry * fwd_y[static_cast<size_t>(t)] +
@@ -651,6 +653,10 @@ EAUDIT_API void e_audit_sb_rabiner_sample_round(
     int32_t* out_trajs,             // (M, T) sampled counterfactual node indices
     double* out_gamma,              // (T, V) linear smoothed/filtered posterior (nullable)
     double* out_log_z) {            // scalar marginal log-evidence log Z (nullable)
+  if (num_steps <= 0 || num_nodes <= 0 || num_samples <= 0) {
+    if (out_log_z) *out_log_z = 0.0;
+    return;
+  }
   const size_t tv = static_cast<size_t>(num_steps * num_nodes);
   std::vector<double> alpha(tv, 0.0);
   std::vector<double> psi(tv, 0.0);
@@ -661,13 +667,16 @@ EAUDIT_API void e_audit_sb_rabiner_sample_round(
   for (int64_t t = 0; t < num_steps; ++t) {
     const double* pt = potentials + t * num_nodes;
     double* psit = psi.data() + t * num_nodes;
-    double mn = pt[0];
-    for (int64_t v = 1; v < num_nodes; ++v) {
-      if (pt[v] < mn) mn = pt[v];
+    double mn = std::numeric_limits<double>::infinity();
+    for (int64_t v = 0; v < num_nodes; ++v) {
+      const double pv = std::isfinite(pt[v]) ? pt[v] : 0.0;
+      if (pv < mn) mn = pv;
     }
+    if (!std::isfinite(mn)) mn = 0.0;
     pot_min[static_cast<size_t>(t)] = mn;
     for (int64_t v = 0; v < num_nodes; ++v) {
-      const double dv = pt[v] - mn;
+      const double pv = std::isfinite(pt[v]) ? pt[v] : 0.0;
+      const double dv = pv - mn;
       psit[v] = (dv > 60.0) ? 0.0 : std::exp(-dv);
     }
   }
@@ -735,7 +744,7 @@ EAUDIT_API void e_audit_sb_rabiner_sample_round(
       sum_t += val;
     }
 
-    if (sum_t <= 1e-300) {
+    if (!(sum_t > 1e-300) || !std::isfinite(sum_t)) {
       const double unif = 1.0 / static_cast<double>(num_nodes);
       for (int64_t i = 0; i < num_nodes; ++i) a_cur[i] = unif;
       log_z_total -= pot_min[static_cast<size_t>(t)];
@@ -1041,14 +1050,18 @@ EAUDIT_API void e_audit_team_potentials_pvs_round(
     const int32_t sn_s = sound_offsets[t];
     const int32_t sn_e = sound_offsets[t + 1];
 
-    double fwd_x[10], fwd_y[10], pitch_rad[10], eye_z[10];
+    const size_t kt = static_cast<size_t>(std::max<int32_t>(0, k_team));
+    std::vector<double> fwd_x(kt, 0.0), fwd_y(kt, 0.0), pitch_rad(kt, 0.0), eye_z(kt, 0.0);
     for (int32_t k = 0; k < k_team; ++k) {
       const double yr = static_cast<double>(team_yaws_deg[t * k_team + k]) * (kPi / 180.0);
-      fwd_x[k] = std::cos(yr);
-      fwd_y[k] = std::sin(yr);
-      pitch_rad[k] = static_cast<double>(team_pitches_deg[t * k_team + k]) * (kPi / 180.0);
-      const double duck = team_duck ? clamp_val(static_cast<double>(team_duck[t * k_team + k]), 0.0, 1.0) : 0.0;
-      eye_z[k] = static_cast<double>(team_pos[(t * k_team + k) * 3 + 2]) + (64.09 - 18.0 * duck);
+      const size_t ks = static_cast<size_t>(k);
+      fwd_x[ks] = std::cos(yr);
+      fwd_y[ks] = std::sin(yr);
+      pitch_rad[ks] = static_cast<double>(team_pitches_deg[t * k_team + k]) * (kPi / 180.0);
+      const double duck = team_duck
+                              ? clamp_val(static_cast<double>(team_duck[t * k_team + k]), 0.0, 1.0)
+                              : 0.0;
+      eye_z[ks] = static_cast<double>(team_pos[(t * k_team + k) * 3 + 2]) + (64.09 - 18.0 * duck);
     }
 
     // Precompute wall-attenuated Steam Audio audibility per sound across alive teammates
@@ -1322,6 +1335,7 @@ EAUDIT_API void e_audit_dma_multimodal_scores(
       const double rx = static_cast<double>(traj[3 * t + 0] - player_pos[3 * t + 0]);
       const double ry = static_cast<double>(traj[3 * t + 1] - player_pos[3 * t + 1]);
       const double rz = static_cast<double>(traj[3 * t + 2] - player_pos[3 * t + 2]);
+      if (!std::isfinite(rx) || !std::isfinite(ry) || !std::isfinite(rz)) continue;
       const double dist = std::max(1.0, std::sqrt(rx * rx + ry * ry + rz * rz));
       const double cos_a = clamp_val(
           (rx * fwd_x[static_cast<size_t>(t)] + ry * fwd_y[static_cast<size_t>(t)] +

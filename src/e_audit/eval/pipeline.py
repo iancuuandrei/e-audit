@@ -66,6 +66,17 @@ def audit_player_round_ecrt(
       - Doubly-Robust Residualized dCRT and Two-Sided Bidirectional E-CRT options.
     """
     steps = rnd.num_steps
+    if steps <= 0:
+        return RoundAuditResult(
+            player_slot=player_slot,
+            target_enemy_slot=target_enemy_slot,
+            true_alignment_score=0.0,
+            counterfactual_mean_score=0.0,
+            round_evalue=1.0,
+            occluded_steps=0,
+            counterfactual_xyz=np.zeros((cfg.num_counterfactuals, 0, 3), dtype=np.float32),
+            channel_evalues={"occluded_aim": 1.0},
+        )
     envelope = PhysicalSensorEnvelope(cfg)
     team_id = int(rnd.team_num[player_slot])
     teammate_idx = np.where(rnd.team_num == team_id)[0]

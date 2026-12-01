@@ -232,3 +232,66 @@ def test_doubly_robust_bidirectional_match_block_ebh_and_model_free_probes() -> 
         pool, np.ones(20, dtype=np.bool_), idx_star,
     )
     assert pr_esp.probe_evalue > 8.0
+
+
+def test_preemptive_crash_hardening_edge_cases() -> None:
+    """Stress-test real-world NaN, empty-round, >10-slot, OOM-len, and bad-grad edge cases."""
+    from e_audit.data.loaders import _match_smoke_expiry, _norm_sid
+    from e_audit.models.scorer import NeuralOccludedActionScorer, gro_ecrt_loss
+    from e_audit.optim.muon import build_hybrid_optimizer
+
+    # 1. SteamID float coercion & Source 2 smoke entityid reuse across rounds
+    assert _norm_sid("76561198000000000.0") == "76561198000000000"
+    assert _norm_sid("Player_3") == "Player_3"
+    assert _match_smoke_expiry(86, 2000, {86: [3150, 46000]}, tick_rate=64) == 3150
+    assert _match_smoke_expiry(86, 45000, {86: [3150, 46000]}, tick_rate=64) == 46000
+    assert classify_weapon_name("USP-S") == (1, True)
+    assert classify_weapon_name("M4A1-S") == (0, True)
+
+    # 2. C++20 Rabiner + PVS potentials survive NaN potentials & k_team=12 (>10) without crash
+    g = build_grid_navgraph(6, 6)
+    b = NavMeshSchrodingerBridge(g)
+    nan_pot = np.full((8, g.num_nodes), np.nan, dtype=np.float64)
+    nodes, _xyz, lg = b.sample_counterfactual_trajectories(
+        nan_pot, num_samples=8, causal_only=True, seed=1
+    )
+    assert nodes.shape == (8, 8) and np.all(np.isfinite(lg))
+
+    env = PhysicalSensorEnvelope(MODEL_PRESETS["tiny"])
+    pot12 = env.team_potentials_round(
+        g.coords,
+        np.zeros((4, 12, 3), dtype=np.float32),
+        np.zeros((4, 12), dtype=np.float32),
+        np.ones((4, 12), dtype=np.bool_),
+        np.zeros((4, 12), dtype=np.float32),
+        [np.zeros((0, 3), dtype=np.float32) for _ in range(4)],
+        team_pitches_deg=np.zeros((4, 12), dtype=np.float32),
+    )
+    assert pot12.shape == (4, g.num_nodes) and np.all(np.isfinite(pot12))
+
+    # 3. NeuralOccludedActionScorer handles T=0, NaN inputs, long T>max_seq_len, & chunked CF
+    cfg = MODEL_PRESETS["tiny"]
+    model = NeuralOccludedActionScorer(cfg)
+    assert model(
+        torch.zeros(2, 0, cfg.player_feat_dim),
+        torch.zeros(2, 0, cfg.rel_enemy_feat_dim),
+        torch.zeros(2, 0),
+    ).shape == (2,)
+
+    p_nan = torch.randn(2, 600, cfg.player_feat_dim)
+    p_nan[0, 5, 0] = float("nan")
+    r_true = torch.randn(2, 600, cfg.rel_enemy_feat_dim)
+    r_cf = torch.randn(2, 12, 600, cfg.rel_enemy_feat_dim)
+    occ = torch.ones(2, 600)
+    s_t = model(p_nan, r_true, occ, max_seq_len=64)
+    s_c = model.score_counterfactuals_chunked(p_nan, r_cf, occ, chunk_size=4, max_seq_len=64)
+    loss = gro_ecrt_loss(s_t, s_c)
+    assert torch.isfinite(loss)
+
+    # 4. NorMuon optimizer skips NaN gradients cleanly without poisoning parameters
+    opt = build_hybrid_optimizer(model, adam_lr=1e-3)
+    for p in model.parameters():
+        p.grad = torch.full_like(p, float("nan"))
+    opt.step()
+    assert all(torch.isfinite(p).all() for p in model.parameters())
+

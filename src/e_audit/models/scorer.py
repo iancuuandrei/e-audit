@@ -122,17 +122,29 @@ class NeuralOccludedActionScorer(nn.Module):
         player_feats: torch.Tensor,
         rel_enemy_feats: torch.Tensor,
         occluded_mask: torch.Tensor,
+        *,
+        max_seq_len: int = 512,
     ) -> torch.Tensor:
         """Compute round-level log-score log g_theta(W_r, A_r, O_r) of shape (B,).
 
-        Args:
-            player_feats: (B, T, player_feat_dim) causal player motion/aim/button telemetry.
-            rel_enemy_feats: (B, T, rel_enemy_feat_dim) relative geometry to candidate enemy W_r.
-            occluded_mask: (B, T) float/bool mask == 1 ONLY on occluded/pre-peek ticks.
+        Hardened against real-data edge cases:
+          - Sanitizes NaN/Inf inputs via `torch.nan_to_num`,
+          - Handles `T == 0` gracefully without crashing,
+          - Caps attention window at `max_seq_len` (default 512 = 64s @ 8 Hz) to prevent OOM
+            on marathon overtime rounds.
         """
+        bsz, seq_len = player_feats.shape[0], player_feats.shape[1]
+        if seq_len == 0:
+            return torch.zeros(bsz, device=player_feats.device, dtype=player_feats.dtype)
+        if seq_len > max_seq_len:
+            player_feats = player_feats[:, -max_seq_len:, :]
+            rel_enemy_feats = rel_enemy_feats[:, -max_seq_len:, :]
+            occluded_mask = occluded_mask[:, -max_seq_len:]
+            seq_len = max_seq_len
+
         x = torch.cat([player_feats, rel_enemy_feats], dim=-1)
+        x = torch.nan_to_num(x, nan=0.0, posinf=1e4, neginf=-1e4)
         h = self.in_proj(x)
-        seq_len = h.shape[1]
         causal_mask = torch.triu(
             torch.ones(seq_len, seq_len, device=h.device, dtype=torch.bool), diagonal=1
         )
@@ -140,22 +152,50 @@ class NeuralOccludedActionScorer(nn.Module):
         step_scores = self.score_head(h).squeeze(-1)  # (B, T)
         mask_f = occluded_mask.float()
         denom = torch.clamp(mask_f.sum(dim=-1), min=1.0)
-        # Scale by sqrt(T_occ) so longer occluded encounters carry natural information weight
         pooled: torch.Tensor = (step_scores * mask_f).sum(dim=-1) / torch.sqrt(denom)
         return pooled
+
+    def score_counterfactuals_chunked(
+        self,
+        player_feats: torch.Tensor,
+        rel_cf_feats: torch.Tensor,
+        occluded_mask: torch.Tensor,
+        *,
+        chunk_size: int = 16,
+        max_seq_len: int = 512,
+    ) -> torch.Tensor:
+        """Memory-bounded VRAM-safe scoring of `(B, M, T, D_rel)` counterfactual worlds."""
+        bsz, m_cf, steps, d_rel = rel_cf_feats.shape
+        out_chunks: list[torch.Tensor] = []
+        for start in range(0, m_cf, max(1, chunk_size)):
+            end = min(m_cf, start + max(1, chunk_size))
+            cur_m = end - start
+            p_exp = (
+                player_feats.unsqueeze(1)
+                .expand(-1, cur_m, -1, -1)
+                .reshape(bsz * cur_m, steps, -1)
+            )
+            r_flat = rel_cf_feats[:, start:end].reshape(bsz * cur_m, steps, d_rel)
+            m_exp = occluded_mask.unsqueeze(1).expand(-1, cur_m, -1).reshape(bsz * cur_m, steps)
+            sc = self.forward(p_exp, r_flat, m_exp, max_seq_len=max_seq_len).view(bsz, cur_m)
+            out_chunks.append(sc)
+        return torch.cat(out_chunks, dim=1)
 
 
 def gro_ecrt_loss(
     true_log_score: torch.Tensor,
     counterfactual_log_scores: torch.Tensor,
+    *,
+    logit_cap: float = 30.0,
 ) -> torch.Tensor:
     """Growth-Rate Optimal (GRO) loss maximizing E[log E_r^{E-CRT}(M)] against closet cheaters.
 
-    Minimizing -log E_r = logsumexp([s_true, s_1..s_M]) - log(M + 1) - s_true is exact
-    InfoNCE / cross-entropy over the M+1 exchangeable worlds!
+    Applies soft logit capping (`logit_cap * tanh(logits / logit_cap)`) to prevent unbounded
+    logit drift and gradient collapse over long runs while preserving exact ranking!
     """
     m = counterfactual_log_scores.shape[-1]
     logits = torch.cat([true_log_score.unsqueeze(-1), counterfactual_log_scores], dim=-1)
+    if logit_cap > 0.0:
+        logits = logit_cap * torch.tanh(logits / logit_cap)
     targets = torch.zeros(logits.shape[0], device=logits.device, dtype=torch.long)
-    # Subtract log(M+1) constant so loss == -E[log E_r^{E-CRT}] directly in nats
     return F.cross_entropy(logits, targets) - math.log(m + 1)

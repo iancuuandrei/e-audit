@@ -18,13 +18,17 @@ _POLAR_EXPRESS_COEFFS: tuple[tuple[float, float, float], ...] = (
 
 
 def polar_orthogonalize(g: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> torch.Tensor:
-    """5-step polar matrix sign orthogonalization (bf16-stable on CUDA, fp32 on CPU)."""
+    """5-step polar matrix sign orthogonalization (bf16 on Ampere/Ada/Hopper, fp32 on T4/CPU)."""
     assert g.ndim == 2
-    x = g.bfloat16() if g.is_cuda else g.float()
+    use_bf16 = g.is_cuda and torch.cuda.is_bf16_supported()
+    x = g.bfloat16() if use_bf16 else g.float()
     transposed = x.shape[0] > x.shape[1]
     if transposed:
         x = x.T
-    x = x / (x.norm() + eps)
+    norm = x.norm()
+    if not torch.isfinite(norm) or float(norm.item()) <= eps:
+        return torch.zeros_like(g)
+    x = x / (norm + eps)
     for idx in range(steps):
         a, b, c = _POLAR_EXPRESS_COEFFS[min(idx, len(_POLAR_EXPRESS_COEFFS) - 1)]
         gram = x @ x.T
@@ -91,6 +95,8 @@ class HybridNorMuonAdamW(torch.optim.Optimizer):
                     if p.grad is None:
                         continue
                     g = p.grad
+                    if not torch.isfinite(g).all():
+                        continue
                     st = self.state[p]
                     if "buf" not in st:
                         st["buf"] = torch.zeros_like(g)
@@ -123,6 +129,8 @@ class HybridNorMuonAdamW(torch.optim.Optimizer):
                     if p.grad is None:
                         continue
                     g = p.grad
+                    if not torch.isfinite(g).all():
+                        continue
                     st = self.state[p]
                     if "step" not in st:
                         st["step"] = 0

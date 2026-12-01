@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -14,7 +15,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from e_audit.runtime.resilient_io import atomic_write_json, sha256_file
+from e_audit.runtime.resilient_io import atomic_write_json, replace_with_retry, sha256_file
 
 
 class CheckpointDigestMismatchError(ValueError):
@@ -71,12 +72,15 @@ def restore_rng_state(
     if torch.cuda.is_available() and "torch_cuda" in rng_state:
         cuda_states = [_as_cpu_byte_tensor(s) for s in rng_state["torch_cuda"]]
         n_dev = torch.cuda.device_count()
-        if n_dev == 0 or len(cuda_states) == n_dev:
-            torch.cuda.set_rng_state_all(cuda_states)
-        elif cuda_states:
-            torch.cuda.set_rng_state(cuda_states[0])
+        with contextlib.suppress(RuntimeError):
+            if n_dev == 0 or len(cuda_states) == n_dev:
+                torch.cuda.set_rng_state_all(cuda_states)
+            elif cuda_states:
+                torch.cuda.set_rng_state(cuda_states[0])
     if sample_gen is not None and "sample_gen" in rng_state:
-        sample_gen.set_state(_as_cpu_byte_tensor(rng_state["sample_gen"]))
+        # Cross-device (CPU <-> CUDA) Philox state sizes differ; restore safely without crashing
+        with contextlib.suppress(RuntimeError):
+            sample_gen.set_state(_as_cpu_byte_tensor(rng_state["sample_gen"]))
 
 
 def save_atomic_checkpoint(
@@ -107,7 +111,7 @@ def save_atomic_checkpoint(
     }
     try:
         torch.save(payload, tmp)
-        os.replace(tmp, dest)
+        replace_with_retry(tmp, dest)
     finally:
         if tmp.exists():
             tmp.unlink(missing_ok=True)
@@ -151,6 +155,12 @@ def load_verified_checkpoint(
     model.load_state_dict(payload["model"])
     if optimizer is not None and "optimizer" in payload:
         optimizer.load_state_dict(payload["optimizer"])
+        # Ensure restored optimizer tensors match parameter devices (CPU <-> CUDA resume!)
+        for param, st in optimizer.state.items():
+            if isinstance(param, torch.Tensor) and isinstance(st, dict):
+                for k, v in list(st.items()):
+                    if isinstance(v, torch.Tensor) and v.device != param.device:
+                        st[k] = v.to(device=param.device)
     if "rng_state" in payload:
         restore_rng_state(payload["rng_state"], sample_gen=sample_gen)
     return payload
