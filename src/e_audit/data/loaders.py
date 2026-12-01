@@ -9,8 +9,57 @@ from typing import Any
 
 import numpy as np
 
-from e_audit.data.schema import CanonicalRound, infer_deterministic_footsteps
+from e_audit.data.schema import (
+    SILENCED_WEAPON_IDS,
+    WEAPON_CLASS_GRENADE,
+    WEAPON_CLASS_KNIFE,
+    WEAPON_CLASS_PRIMARY,
+    CanonicalRound,
+    classify_weapon_id,
+    classify_weapon_name,
+    infer_deterministic_footsteps,
+)
 from e_audit.physics.navmesh import NavGraph, build_grid_navgraph
+
+_CS2CD_REQUIRED_COLS: tuple[str, ...] = (
+    "tick",
+    "steamid",
+    "total_rounds_played",
+    "X",
+    "Y",
+    "Z",
+    "velocity_X",
+    "velocity_Y",
+    "velocity_Z",
+    "yaw",
+    "pitch",
+    "is_alive",
+    "team_num",
+    "flash_duration",
+    "is_walking",
+    "FIRE",
+    "duck_amount",
+    "is_in_reload",
+    "is_scoped",
+    "item_def_idx",
+    "active_weapon_name",
+    "is_silencer_on",
+    "in_bomb_zone",
+)
+
+
+def _read_parquet_projected(path: str | Path, desired_cols: tuple[str, ...]) -> Any:
+    """Zero-waste column-projected Parquet reader (reads ~23 of 222 CS2CD columns via PyArrow)."""
+    import pandas as pd  # type: ignore[import-untyped]
+
+    try:
+        import pyarrow.parquet as pq  # type: ignore[import-untyped]
+
+        schema_names = set(pq.read_schema(path).names)
+        cols = [c for c in desired_cols if c in schema_names]
+        return pq.read_table(path, columns=cols or None).to_pandas()
+    except ImportError:
+        return pd.read_parquet(path)
 
 
 def load_cs2cd_match_json_and_parquet(
@@ -24,14 +73,12 @@ def load_cs2cd_match_json_and_parquet(
 
     Requires optional `pandas` + `pyarrow` (`pip install -e ".[data]"`).
     """
-    import pandas as pd  # type: ignore[import-untyped]
-
     meta = json.loads(Path(json_path).read_text(encoding="utf-8"))
     info = meta.get("CSstats_info", [{}])
     map_name = str(info[0].get("map", "unknown")) if info else "unknown"
     cheater_ids = {str(c["steamid"]) for c in meta.get("cheaters", []) if "steamid" in c}
 
-    df = pd.read_parquet(parquet_path)
+    df = _read_parquet_projected(parquet_path, _CS2CD_REQUIRED_COLS)
     stride = max(1, tick_rate // step_hz)
     # Identify active player steamids (up to 10)
     steamids = sorted(str(s) for s in df["steamid"].dropna().unique())[:10]
@@ -56,6 +103,13 @@ def load_cs2cd_match_json_and_parquet(
         pos = np.array([float(det["x"]), float(det["y"]), float(det["z"])], dtype=np.float32)
         smokes.append((t0, t1, pos))
 
+    he_blasts: list[tuple[int, int, np.ndarray]] = []
+    he_dur = int(2.5 * tick_rate)
+    for det in meta.get("hegrenade_detonate", []):
+        t0 = int(det["tick"])
+        pos = np.array([float(det["x"]), float(det["y"]), float(det["z"])], dtype=np.float32)
+        he_blasts.append((t0, t0 + he_dur, pos))
+
     # Segment rounds by `total_rounds_played`
     rounds_out: list[CanonicalRound] = []
     if "total_rounds_played" not in df.columns:
@@ -77,6 +131,11 @@ def load_cs2cd_match_json_and_parquet(
         walking = np.zeros((t_len, 10), dtype=np.bool_)
         firing = np.zeros((t_len, 10), dtype=np.bool_)
         footstep = np.zeros((t_len, 10), dtype=np.bool_)
+        duck = np.zeros((t_len, 10), dtype=np.float32)
+        reloading = np.zeros((t_len, 10), dtype=np.bool_)
+        scoped = np.zeros((t_len, 10), dtype=np.bool_)
+        w_class = np.zeros((t_len, 10), dtype=np.int8)
+        silenced = np.zeros((t_len, 10), dtype=np.bool_)
         team = np.full(10, 2, dtype=np.int8)
 
         p_mapped = sub["steamid"].astype(str).map(sid_to_idx)
@@ -102,6 +161,29 @@ def load_cs2cd_match_json_and_parquet(
                 walking[t_idx, p_idx] = sub_v["is_walking"].fillna(False).to_numpy(dtype=np.bool_)
             if "FIRE" in sub_v.columns:
                 firing[t_idx, p_idx] = sub_v["FIRE"].fillna(False).to_numpy(dtype=np.bool_)
+            if "duck_amount" in sub_v.columns:
+                duck[t_idx, p_idx] = sub_v["duck_amount"].fillna(0.0).to_numpy(dtype=np.float32)
+            if "is_in_reload" in sub_v.columns:
+                reloading[t_idx, p_idx] = (
+                    sub_v["is_in_reload"].fillna(False).to_numpy(dtype=np.bool_)
+                )
+            if "is_scoped" in sub_v.columns:
+                scoped[t_idx, p_idx] = sub_v["is_scoped"].fillna(False).to_numpy(dtype=np.bool_)
+            if "item_def_idx" in sub_v.columns:
+                wids = sub_v["item_def_idx"].fillna(0).to_numpy(dtype=np.int64)
+                w_class[t_idx, p_idx] = np.array(
+                    [classify_weapon_id(int(w)) for w in wids], dtype=np.int8
+                )
+                silenced[t_idx, p_idx] = np.isin(wids, list(SILENCED_WEAPON_IDS))
+            elif "active_weapon_name" in sub_v.columns:
+                names = sub_v["active_weapon_name"].fillna("").astype(str).tolist()
+                parsed = [classify_weapon_name(nm) for nm in names]
+                w_class[t_idx, p_idx] = np.array([p[0] for p in parsed], dtype=np.int8)
+                silenced[t_idx, p_idx] = np.array([p[1] for p in parsed], dtype=np.bool_)
+            if "is_silencer_on" in sub_v.columns:
+                silenced[t_idx, p_idx] |= (
+                    sub_v["is_silencer_on"].fillna(False).to_numpy(dtype=np.bool_)
+                )
             if "team_num" in sub_v.columns:
                 team[p_idx] = sub_v["team_num"].fillna(2).to_numpy(dtype=np.int8)
             if foot_set:
@@ -111,10 +193,15 @@ def load_cs2cd_match_json_and_parquet(
                         footstep[ti, pi] = True
 
         smoke_list: list[np.ndarray] = []
+        he_list: list[np.ndarray] = []
         for tk in all_ticks:
             active = [s_pos for t0, t1, s_pos in smokes if t0 <= int(tk) <= t1]
             smoke_list.append(
                 np.stack(active, axis=0) if active else np.zeros((0, 3), dtype=np.float32)
+            )
+            active_he = [h_pos for t0, t1, h_pos in he_blasts if t0 <= int(tk) <= t1]
+            he_list.append(
+                np.stack(active_he, axis=0) if active_he else np.zeros((0, 3), dtype=np.float32)
             )
 
         rounds_out.append(
@@ -137,6 +224,13 @@ def load_cs2cd_match_json_and_parquet(
                 is_footstep=footstep,
                 smoke_centers=smoke_list,
                 cheater_slots=cheater_slots,
+                duck_amount=duck,
+                grounded=(np.abs(vel[..., 2]) < 25.0),
+                is_reloading=reloading,
+                is_scoped=scoped,
+                weapon_class=w_class,
+                is_silenced=silenced,
+                he_centers=he_list,
             )
         )
     return rounds_out
@@ -344,4 +438,50 @@ def simulate_round_on_navgraph(
         cheater_slots=(0,) if esp_strength > 0.0 else (),
     )
     info = {"enemy_nodes": e_nodes, "right_mask": graph.coords[:, 0] > 100.0, "num_nodes": v}
+    return rnd, info
+
+
+def simulate_lookaway_dma_radar_round(
+    graph: NavGraph,
+    apsp_dist: np.ndarray,
+    *,
+    steps: int = 32,
+    is_dma_cheater: bool = False,
+    seed: int = 42,
+) -> tuple[CanonicalRound, dict[str, Any]]:
+    """Simulate a disciplined 2D DMA Web-Radar cheater who NEVER aims through walls!
+
+    Both clean and DMA players hold the exact same legitimate doorway yaw (so crosshair-only
+    alignment scores ~0!). The DMA radar user ONLY leaks hidden enemy proximity via tactical
+    vulnerability discipline: holding knife/grenade when the unseen enemy is far (TTC > 2.5s)
+    and switching immediately to rifle when the unseen enemy closes distance behind the wall!
+    """
+    rnd, info = simulate_round_on_navgraph(graph, steps=steps, esp_strength=0.0, seed=seed)
+    rng = np.random.default_rng(seed + 404)
+    p_nodes = graph.nearest_nodes(rnd.positions[:, 0, :])
+    e_nodes = info["enemy_nodes"]
+    # Threshold at median geodesic distance from Player 0 to the occluded right half
+    right_nodes = np.where(info["right_mask"])[0]
+    med_ttc = float(np.median(apsp_dist[int(p_nodes[0]), right_nodes])) / 240.0
+
+    w_class = np.full((steps, 10), WEAPON_CLASS_PRIMARY, dtype=np.int8)
+    reloading = np.zeros((steps, 10), dtype=np.bool_)
+    for t in range(steps):
+        d_geo = float(apsp_dist[int(p_nodes[t]), int(e_nodes[t])])
+        ttc = d_geo / 240.0
+        if is_dma_cheater:
+            # DMA holds knife/nade only beyond median TTC; switches to rifle when close!
+            if ttc > med_ttc:
+                w_class[t, 0] = WEAPON_CLASS_GRENADE if (t % 2 == 0) else WEAPON_CLASS_KNIFE
+            else:
+                w_class[t, 0] = WEAPON_CLASS_PRIMARY
+        else:
+            # Clean player pulls out nade/knife independently of hidden enemy TTC
+            if rng.random() < 0.45:
+                w_class[t, 0] = WEAPON_CLASS_GRENADE if (t % 2 == 0) else WEAPON_CLASS_KNIFE
+    rnd.weapon_class = w_class
+    rnd.is_reloading = reloading
+    rnd.grounded = np.ones((steps, 10), dtype=np.bool_)
+    rnd.duck_amount = np.zeros((steps, 10), dtype=np.float32)
+    rnd.cheater_slots = (0,) if is_dma_cheater else ()
     return rnd, info

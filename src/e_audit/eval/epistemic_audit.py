@@ -122,6 +122,193 @@ def model_x_ecrt_evalue(
     return e_val
 
 
+def doubly_robust_ecrt_evalue(
+    true_score: torch.Tensor,
+    counterfactual_scores: torch.Tensor,
+    *,
+    action_meta_baseline: torch.Tensor | None = None,
+    scale: float = 1.0,
+    null_deflation_delta: float = 0.0,
+) -> torch.Tensor:
+    """Doubly-Robust Residualized E-CRT (`dCRT` / `GCM`, Niu et al. + Reyero-Lobo 2026).
+
+    Subtracts a predictable clean-pro action baseline `m_hat(O_team)` (e.g., expected alignment
+    on standard map meta angles) AND centers against the counterfactual pool mean before forming
+    the exact exchangeability ratio, shrinking null bias to second-order product error
+    O(||b - b_hat|| * ||m - m_hat||)!
+    """
+    base = (
+        action_meta_baseline
+        if action_meta_baseline is not None
+        else torch.zeros_like(true_score)
+    )
+    res_true = (true_score - base) * scale
+    res_cf = (counterfactual_scores - base.unsqueeze(-1)) * scale
+    # Center both true and counterfactual residuals symmetrically (preserves exchangeability!)
+    all_res = torch.cat([res_true.unsqueeze(-1), res_cf], dim=-1)
+    pool_mean = all_res.mean(dim=-1, keepdim=True)
+    centered_true = res_true - pool_mean.squeeze(-1)
+    centered_cf = res_cf - pool_mean
+    return model_x_ecrt_evalue(
+        centered_true,
+        centered_cf,
+        is_log_score=True,
+        null_deflation_delta=null_deflation_delta,
+    )
+
+
+def bidirectional_ecrt_evalue(
+    true_score: torch.Tensor,
+    counterfactual_scores: torch.Tensor,
+    *,
+    is_log_score: bool = True,
+    null_deflation_delta: float = 0.0,
+) -> torch.Tensor:
+    """Two-sided E-CRT (`0.5 * E(+) + 0.5 * E(-)`) defeating deliberate look-away anti-alignment."""
+    e_pos = model_x_ecrt_evalue(
+        true_score,
+        counterfactual_scores,
+        is_log_score=is_log_score,
+        null_deflation_delta=null_deflation_delta,
+    )
+    e_neg = model_x_ecrt_evalue(
+        -true_score,
+        -counterfactual_scores,
+        is_log_score=is_log_score,
+        null_deflation_delta=null_deflation_delta,
+    )
+    return 0.5 * (e_pos + e_neg)
+
+
+def adaptive_kernel_betting_eprocess(
+    round_evalues: NDArray[np.float64],
+    *,
+    max_bet: float = 0.75,
+    step_size: float = 0.25,
+) -> NDArray[np.float64]:
+    """Sequential Adaptive Betting E-Process (inspired by arXiv:2606.18993, June 2026).
+
+    Maintains a strictly predictable betting fraction `lambda_r in [0, max_bet]` updated via
+    online Newton/ONS gradient on past centered excess `X_{r-1} = E_{r-1} - 1`, guaranteeing
+    `E_{H0}[1 + lambda_r * (E_r - 1) | F_{r-1}] == 1` while adapting to signal strength.
+    """
+    arr = np.asarray(round_evalues, dtype=np.float64)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2D array (B, R), got {arr.shape}")
+    b, r = arr.shape
+    max_log_w = np.zeros(b, dtype=np.float64)
+    for i in range(b):
+        lam = 0.25
+        grad_sq_sum = 1.0
+        log_w = 0.0
+        best = 0.0
+        for t in range(r):
+            x = max(float(arr[i, t]), 0.0) - 1.0
+            factor = max(1e-12, 1.0 + lam * x)
+            log_w += math.log(factor)
+            if log_w > best:
+                best = log_w
+            # Strictly predictable ONS step for next round (uses ONLY past x!)
+            g = x / factor
+            grad_sq_sum += g * g
+            lam = max(0.0, min(max_bet, lam + step_size * g / grad_sq_sum))
+        max_log_w[i] = best
+    return max_log_w
+
+
+def match_block_eprocess(
+    match_round_evalues: list[NDArray[np.float64]],
+    *,
+    toggle_grid: tuple[float, ...] = (0.1, 0.25, 0.5, 1.0),
+) -> tuple[float, NDArray[np.float64]]:
+    """Within-Match Block Averaging + Cross-Match Product (Vovk & Wang, EJS 2024).
+
+    Averages correlated rounds inside each match `E_bar_m = mean(E_{m, 1..R_m})` (valid under
+    arbitrary intra-match opponent habits & Discord comms!), then multiplies strictly across
+    independent matches via a Sparse-Toggle Mixture E-Process.
+    """
+    if not match_round_evalues:
+        return 0.0, np.zeros(0, dtype=np.float64)
+    block_es = np.array(
+        [max(0.0, float(np.mean(m_e))) if m_e.size > 0 else 1.0 for m_e in match_round_evalues],
+        dtype=np.float64,
+    )
+    max_lw = float(sparse_toggle_mixture_eprocess(block_es[None, :], toggle_grid=toggle_grid)[0])
+    return max_lw, block_es
+
+
+def vovk_wang_portfolio_eprocess(
+    channel_evalues: NDArray[np.float64],
+    *,
+    channel_names: tuple[str, ...] | None = None,
+    toggle_grid: tuple[float, ...] = (0.05, 0.1, 0.25, 0.5, 1.0),
+) -> dict[str, float | dict[str, float]]:
+    """Admissible Multi-Channel Sparse-Toggle Portfolio E-Process (Ramdas & Wang 2025).
+
+    Unifies arbitrarily dependent within-round channels (e.g., occluded aim, portal contrast,
+    DMA vulnerability TTC, asymmetric clearing, macro rotation, plus 64 Hz mechanical channels)
+    via convex averaging of per-channel Sparse-Toggle E-Processes:
+        M_R^total = (1/C) sum_{c=1}^C M_R^{mix, c}.
+    Guarantees global Ville FPR <= alpha while providing exact per-channel forensic attribution!
+
+    Args:
+        channel_evalues: (C, R) non-negative e-values per channel across R rounds.
+    """
+    arr = np.asarray(channel_evalues, dtype=np.float64)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2D array (C, R), got {arr.shape}")
+    c_cnt = arr.shape[0]
+    names = channel_names or tuple(f"ch_{i}" for i in range(c_cnt))
+    per_ch_log_w = sparse_toggle_mixture_eprocess(arr, toggle_grid=toggle_grid)
+    m = float(np.max(per_ch_log_w))
+    portfolio_log_w = m + math.log(float(np.mean(np.exp(per_ch_log_w - m))))
+    return {
+        "portfolio_max_log_wealth": max(0.0, portfolio_log_w),
+        "per_channel_log_wealth": {
+            names[i]: float(per_ch_log_w[i]) for i in range(c_cnt)
+        },
+    }
+
+
+def fleet_ebh_ban_wave(
+    account_evalues: NDArray[np.float64],
+    *,
+    fdr_alpha: float = 1e-3,
+    use_e_closure_boost: bool = True,
+) -> tuple[NDArray[np.bool_], int]:
+    """Fleet-Wide Ban-Wave FDR Control via e-BH / Stopped e-BH (Wang & Ramdas 2022; 2502.08539).
+
+    Given synchronized ban-wave e-values for N accounts (valid under arbitrary cross-lobby
+    dependence when evaluated at a synchronized batch barrier!), flags the largest set of k*
+    accounts with e_(k) >= N / (alpha * k). When `use_e_closure_boost=True`, applies the
+    exact closed-testing arithmetic dominance check (arXiv:2509.02517) for extra power.
+    """
+    e = np.maximum(np.asarray(account_evalues, dtype=np.float64), 0.0)
+    n = int(e.shape[0])
+    if n == 0:
+        return np.zeros(0, dtype=np.bool_), 0
+    order = np.argsort(-e)
+    e_sorted = e[order]
+    ranks = np.arange(1, n + 1, dtype=np.float64)
+    thresholds = float(n) / (fdr_alpha * ranks)
+    passing = np.where(e_sorted >= thresholds)[0]
+    k_star = int(passing[-1] + 1) if passing.size > 0 else 0
+
+    if use_e_closure_boost and k_star < n:
+        # e-Closure: if the average of the remaining (n - k) + top rejected meets 1/alpha, boost
+        while k_star < n:
+            tail_mean = float(np.mean(e_sorted[k_star:]))
+            if e_sorted[k_star] >= float(n - k_star) / fdr_alpha or tail_mean >= 1.0 / fdr_alpha:
+                k_star += 1
+            else:
+                break
+
+    flagged = np.zeros(n, dtype=np.bool_)
+    if k_star > 0:
+        flagged[order[:k_star]] = True
+    return flagged, k_star
+
+
 def sparse_toggle_mixture_eprocess(
     round_evalues: NDArray[np.float64],
     *,

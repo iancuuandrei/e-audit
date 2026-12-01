@@ -30,13 +30,17 @@ Modern kernel anti-cheats and binary telemetry classifiers face an unsolved bott
 
 `e-audit` **throws away binary cheat classification completely** and operates **100% server-native on `.dem` / tick telemetry** (zero pixels rendered at runtime):
 
-1. **Offline Physical Sensor Envelope (`src/e_audit/physics/sensor_envelope.py`):** Calibrated *once offline* against `CounterStrike-0.1K`'s lossless Steam Audio FLAC and segmentation masks, modeling exact acoustic masking (gunfire/flash deafening) and ray-sphere smoke occlusion.
-2. **Exact NavMesh Twisted Reflected Schrödinger Bridge (`src/e_audit/models/schrodinger_bridge.py`, `native/e_audit_native.cpp`):** Runs an exact log-domain sparse Forward–Backward pass on the map's Rust `awpy` NavMesh graph (exact zero-flux Neumann wall boundaries + Team-Union negative-LoS Feynman–Kac killing + acoustic likelihood) to sample **M = 64 exchangeable counterfactual hidden enemy trajectories** consistent with *everything* Team A legally saw and heard.
-3. **Exact 5!-Enumerated Rao-Blackwellized PMBM (`src/e_audit/models/pmbm.py`):** Because CS2 has at most 5 alive enemies (`5! = 120`), multi-target identity association is **exact** in one vectorized op—marginalizing `{still, walk, run}` so silence itself carries exact Bayesian evidence.
-4. **Misspecification-Proof Model-X Trajectory E-CRT + Sparse-Toggle E-Processes (`src/e_audit/eval/epistemic_audit.py`):** Tests strictly on **occluded / pre-peek ticks** (isolating wallhacks from aimbots) whether Player *i* tracks true hidden enemies better than the 64 counterfactual worlds. Because Player *i*'s unknown policy cancels out identically under the clean null H₀, skill rank cancels out (Gold Nova vs. Tier-1 Pro) and `E[E_r | H₀] = 1` holds for **any** misspecified scorer—enforcing Ville's inequality (`FPR ≤ 1e-4`) and the **No-Free-Advantage Theorem**:
+1. **Offline-Calibrated Physical Sensor Envelope & Steam Audio Mirror (`src/e_audit/physics/{sensor_envelope,steam_audio,navmesh}.py`):** O(1) Dual-Bitset PVS wall occlusion, 3D eye-height frustum (`64.09 - 18*duck`), HE-grenade-carved volumetric smoke, exact Valve `item_def_idx` silenced gunfire (`1,200 HU` M4A1-S/USP-S), and a zero-audio mirror of Valve's open-source Steam Audio `IPLPathEffect` separating **diffraction portal aiming** (clean pros) from **through-wall tracking** (wallhackers).
+2. **Rabiner Linear-Domain NavMesh Schrödinger Bridge, 5V Kinetic CTMC & Joint-5 Strategy Mixture (`src/e_audit/models/schrodinger_bridge.py`, `native/e_audit_native.cpp`):** Runs barrier-free Rabiner scaled Forward–Backward OR **collider-free Causal Forward Filtering** (`1.13–1.70 ms/round` on a 2,025-node CS2 NavMesh — **640×–963× faster than Python**), plus non-reversible `5V` Jensen-uniformized kinetic CTMCs (`GSBoG` / `ScooBDoob` 2025–2026), Tier-1 Latent Tactical-Strategy Joint-5 counterfactuals (`Orland` 2025 / `EntangledSBM` 2026), and Dirichlet-smoothed `CounterStrike-1K` meta-priors.
+3. **Exact 5!-Enumerated Rao-Blackwellized PMBM (`src/e_audit/models/pmbm.py`, C++20 `e_audit_pmbm_exact5`):** Because CS2 has at most 5 alive enemies (`5! = 120`), exact multi-target identity association runs in **0.49 ms per 1,000 steps (238× faster than Python)** while marginalizing `{still, walk, run}` so silence carries exact Bayesian evidence.
+4. **2025–2026 E-Value Auditing Suite & Model-Free Phantom E-Probes (`src/e_audit/eval/{epistemic_audit,phantom_probes}.py`):**
+   - **Doubly-Robust Residualized dCRT** (`Niu et al.` + `Reyero-Lobo 2026`), **Two-Sided Bidirectional E-CRT** (defeating look-away anti-alignment), and **Sequential Adaptive Betting** (`arXiv:2606.18993`).
+   - **Multi-Modal 2D DMA-Radar Portfolio (Vovk–Wang / Ramdas & Wang 2025):** Fuses occluded aim, geodesic Time-to-Contact vulnerability (`S_vuln` — catching disciplined DMA radar users who *never* aim through walls!), asymmetric counter-strafe clearing (`S_clear`), macro bombsite rotation (`S_rot`), and Steam Audio portal contrast under global Ville `FPR ≤ 1e-4`.
+   - **Match-Level Block Averaging + Fleet-Wide Stopped `e-BH` / `e-Closure` (`arXiv:2502.08539`, `arXiv:2509.02517`):** Preserves validity under within-match opponent habits/comms and guarantees fleet-wide FDR control across synchronized ban waves.
+   - **100% Model-Free Randomized Occluded Phantom E-Probes:** Bridges passive `E-AUDIT` with active server deception (zero client suppression flag behind solid walls; exact model-free `E[E_probe | H₀] = 1` catching unfiltered DMA in 1–3 rounds!).
 
 $$
-\Delta U \le \sqrt{\frac{H_{\text{eff}}\,\log(1/\alpha)}{2 R}} \xrightarrow{R \to \infty} 0
+\Delta U_{\mathcal{G}} \le \sqrt{\frac{H_{\text{eff}}\,\log(1/\alpha)}{2 R}} \xrightarrow{R \to \infty} 0
 $$
 
 ## Architecture
@@ -58,16 +62,18 @@ flowchart LR
 
 ## Native C++20 + OpenMP Acceleration
 
-All core hot paths run in a zero-dependency C++20 + OpenMP library (`native/e_audit_native.cpp`, compiles in ~1 s with automatic NumPy fallback). Verified on a realistic 2,025-node CS2-scale NavMesh (`T = 64` steps, `M = 64` counterfactuals) and 10,000-match sequential sweeps:
+All 16 core hot paths run in a zero-dependency C++20 + OpenMP library (`native/e_audit_native.cpp`, compiles in ~2 s with automatic NumPy fallback). Verified live on a realistic 2,025-node CS2-scale NavMesh (`T = 64` steps, `M = 64` counterfactuals) and 10,000-match sequential sweeps:
 
 | Kernel (`native/e_audit_native.cpp`) | Workload | Python / NumPy | C++20 + OpenMP | Speedup |
 | :--- | :--- | ---: | ---: | ---: |
-| `e_audit_cusum_batch` | 10,000 matches × 64 steps | 75.16 ms | 0.29 ms | **260.9×** |
-| `e_audit_team_potentials_round` | Full round (`T=64`, `V=2,025`, 5 teammates + smokes + sound) | 49.64 ms | 0.73 ms | **68.3×** |
-| `e_audit_nearest_nodes` | 640 3D queries × 2,025 NavMesh nodes | 14.23 ms | 0.32 ms | **44.8×** |
-| `e_audit_sb_sample_round` | Forward–Backward + `M=64` counterfactual sampling (`V=2,025`) | 1,088.73 ms | 27.99 ms | **38.9×** |
-| `e_audit_nav_build_transitions` | Column-stochastic CSR + transpose build (`V=2,025`) | 19.46 ms | 0.75 ms | **26.1×** |
-| `e_audit_mixture_and_esr` | Sparse-Toggle Mixture + e-SR (10,000 matches × 30 rounds) | 27.87 ms | 7.21 ms | **3.9×** |
+| `e_audit_sb_rabiner_sample_round` (Causal) | Collider-free Causal Filter + `M=64` paths (`V=2,025`) | 1,088.73 ms | **1.13 ms** | **963.5×** |
+| `e_audit_sb_rabiner_sample_round` (Smooth) | Rabiner Scaled Bridge + `M=64` paths (`V=2,025`, `1.8e-16` parity) | 1,088.73 ms | **1.70 ms** | **640.4×** |
+| `e_audit_cusum_batch` | 10,000 matches × 64 steps | 75.16 ms | **0.29 ms** | **260.9×** |
+| `e_audit_pmbm_exact5` | Exact `5! = 120` PMBM marginals (1,000 steps) | 117.73 ms | **0.49 ms** | **238.4×** |
+| `e_audit_team_potentials_round` | Full round (`T=64`, `V=2,025`, 5 teammates + smokes + sound) | 49.64 ms | **0.73 ms** | **68.3×** |
+| `e_audit_nearest_nodes` | 640 3D queries × 2,025 NavMesh nodes | 14.23 ms | **0.32 ms** | **44.8×** |
+| `e_audit_nav_build_transitions` | Column-stochastic CSR + transpose build (`V=2,025`) | 19.46 ms | **0.75 ms** | **26.1×** |
+| `e_audit_mixture_and_esr` | Sparse-Toggle Mixture + e-SR (10,000 matches × 30 rounds) | 27.87 ms | **7.21 ms** | **3.9×** |
 
 ## Installation & Verification
 
@@ -76,7 +82,7 @@ python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"            # Add `data` extra for awpy + Hugging Face Parquets
 
-# Compile zero-dependency C++20 + OpenMP NavMesh & E-Process native engine (~1s)
+# Compile zero-dependency 16-kernel C++20 + OpenMP native engine (~2s)
 python native/build_native.py --force
 
 # Run lint, strict static typechecking, and full physics/math test suite
@@ -84,9 +90,10 @@ ruff check src tests scripts native
 mypy src
 pytest -v
 
-# Inspect presets, run NavMesh Model-X E-CRT demo, and GRO scorer smoke test
+# Run presets, Wallhack demo, 2025-2026 SOTA Look-Away DMA + Phantom E-Probe + e-BH benchmark, and GRO smoke train
 python -m e_audit.cli inspect-presets
 python -m e_audit.cli nav-audit-demo --rounds 25
+python -m e_audit.cli benchmark-v2 --rounds 25
 python -m e_audit.cli smoke-train --preset tiny --steps 3
 ```
 

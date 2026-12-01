@@ -13,7 +13,11 @@ import numpy as np
 from numpy.typing import NDArray
 
 from e_audit.config import EAuditConfig
-from e_audit.native.accel import team_potentials_round_native
+from e_audit.native.accel import (
+    nearest_nodes_batch,
+    team_potentials_pvs_round_native,
+    team_potentials_round_native,
+)
 
 
 @dataclass
@@ -21,10 +25,15 @@ class PhysicalSensorEnvelope:
     """Fast server-native physical observation likelihood P(O_t^team | node x)."""
 
     cfg: EAuditConfig
-    # Acoustic audibility logistic parameters (calibratable offline from 0.1K lossless FLAC)
+    # Acoustic audibility logistic parameters calibrated to CS2 Steam Audio open-air ranges [HU]
     footstep_half_range: float = 950.0
-    gunshot_half_range: float = 3200.0
-    reload_half_range: float = 820.0
+    gunshot_half_range: float = 3600.0
+    silenced_gunshot_half_range: float = 1200.0
+    reload_half_range: float = 550.0
+    bomb_half_range: float = 1050.0
+    scope_half_range: float = 250.0
+    wall_audio_atten: float = 1.6
+    he_hole_radius_units: float = 120.0
     masking_penalty_per_shot: float = 220.0
     flash_deafen_scale: float = 0.65
 
@@ -81,8 +90,10 @@ class PhysicalSensorEnvelope:
         return {
             "footstep": self.footstep_half_range,
             "gunshot": self.gunshot_half_range,
+            "gunshot_silenced": self.silenced_gunshot_half_range,
             "reload": self.reload_half_range,
-            "bomb": self.reload_half_range,
+            "bomb": self.bomb_half_range,
+            "scope": self.scope_half_range,
         }.get(sound_kind, self.footstep_half_range)
 
     def acoustic_audibility_prob(
@@ -173,10 +184,21 @@ class PhysicalSensorEnvelope:
         *,
         step_sounds: list[tuple[NDArray[np.float32], list[str]]] | None = None,
         los_clear_matrix: NDArray[np.bool_] | None = None,
+        pvs_any_bits: NDArray[np.uint64] | None = None,
+        pvs_frac_u8: NDArray[np.uint8] | None = None,
+        team_pitches_deg: NDArray[np.float32] | None = None,
+        team_duck: NDArray[np.float32] | None = None,
+        he_centers_per_step: list[NDArray[np.float32]] | None = None,
         half_fov_deg: float = 53.13,
+        half_vfov_deg: float = 37.0,
         use_native: bool = True,
     ) -> NDArray[np.float64]:
-        """Compute full-round (T, V) Team-Union Feynman-Kac potentials in ONE C++20 OpenMP pass."""
+        """Compute full-round (T, V) Team-Union Feynman-Kac potentials in ONE C++20 OpenMP pass.
+
+        Automatically upgrades to the O(1) Dual-Bitset PVS + 3D eye-height + HE-carved smoke
+        kernel whenever `pvs_any_bits`, `team_pitches_deg`, `team_duck`, or `he_centers_per_step`
+        are supplied.
+        """
         steps = team_positions.shape[0]
         if los_clear_matrix is None and use_native:
             smoke_offsets = np.zeros(steps + 1, dtype=np.int32)
@@ -215,6 +237,74 @@ class PhysicalSensorEnvelope:
                 if range_chunks
                 else np.zeros((0,), dtype=np.float32)
             )
+
+            use_pvs_kernel = (
+                pvs_any_bits is not None
+                or team_pitches_deg is not None
+                or team_duck is not None
+                or he_centers_per_step is not None
+            )
+            if use_pvs_kernel:
+                k_team = team_positions.shape[1]
+                t_nodes = nearest_nodes_batch(team_positions, node_coords)
+                s_nodes = (
+                    nearest_nodes_batch(sound_xyz, node_coords)
+                    if sound_xyz.shape[0] > 0
+                    else np.zeros((0,), dtype=np.int32)
+                )
+                pitches = (
+                    team_pitches_deg
+                    if team_pitches_deg is not None
+                    else np.zeros((steps, k_team), dtype=np.float32)
+                )
+                ducks = (
+                    team_duck
+                    if team_duck is not None
+                    else np.zeros((steps, k_team), dtype=np.float32)
+                )
+                he_offsets = np.zeros(steps + 1, dtype=np.int32)
+                he_chunks: list[NDArray[np.float32]] = []
+                if he_centers_per_step is not None:
+                    for t in range(steps):
+                        hc = he_centers_per_step[t]
+                        he_offsets[t + 1] = he_offsets[t] + hc.shape[0]
+                        if hc.shape[0] > 0:
+                            he_chunks.append(np.ascontiguousarray(hc, dtype=np.float32))
+                he_xyz = (
+                    np.concatenate(he_chunks, axis=0)
+                    if he_chunks
+                    else np.zeros((0, 3), dtype=np.float32)
+                )
+                pvs_out = team_potentials_pvs_round_native(
+                    node_coords,
+                    t_nodes,
+                    team_positions,
+                    team_yaws_deg,
+                    pitches,
+                    ducks,
+                    team_alive,
+                    team_flash,
+                    smoke_xyz,
+                    smoke_offsets,
+                    sound_xyz,
+                    sound_ranges,
+                    sound_offsets,
+                    pvs_any_bits=pvs_any_bits,
+                    pvs_frac_u8=pvs_frac_u8,
+                    he_xyz=he_xyz,
+                    he_offsets=he_offsets,
+                    sound_nodes=s_nodes,
+                    smoke_radius=self.cfg.smoke_radius_units,
+                    he_hole_radius=self.he_hole_radius_units,
+                    wall_audio_atten=self.wall_audio_atten,
+                    los_killing_potential=self.cfg.los_killing_potential,
+                    acoustic_sigma=self.cfg.acoustic_sigma_units,
+                    half_hfov_deg=half_fov_deg,
+                    half_vfov_deg=half_vfov_deg,
+                    use_native=True,
+                )
+                if pvs_out is not None:
+                    return pvs_out
 
             native_out = team_potentials_round_native(
                 node_coords,

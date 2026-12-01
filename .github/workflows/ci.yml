@@ -29,3 +29,5 @@ jobs:
           ruff check src tests scripts native
           mypy src
           pytest -v
+          python -m e_audit.cli nav-audit-demo --rounds 10
+          python -m e_audit.cli benchmark-v2 --rounds 10

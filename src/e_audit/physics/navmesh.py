@@ -213,3 +213,109 @@ def load_awpy_navgraph(map_name: str, nav_path: str | None = None) -> NavGraph:
         edge_dists=np.asarray(dists_list, dtype=np.float32),
         area_ids=np.asarray(area_ids, dtype=np.int64),
     )
+
+
+def build_grid_pvs_bitset(
+    nx: int,
+    ny: int,
+    wall_mask: NDArray[np.bool_],
+) -> NDArray[np.uint64]:
+    """Compute exact 2D DDA/Bresenham Dual-Bitset PVS `(V, ceil(V/64))` for a grid arena.
+
+    Two walkable cells `(x0, y0)` and `(x1, y1)` have PVS bit = 1 iff no solid wall cell
+    intersects the line segment between them (zero wall-leakage!).
+    """
+    cell_to_node: dict[tuple[int, int], int] = {}
+    node_xy: list[tuple[int, int]] = []
+    for ix in range(nx):
+        for iy in range(ny):
+            if not bool(wall_mask[ix, iy]):
+                cell_to_node[(ix, iy)] = len(node_xy)
+                node_xy.append((ix, iy))
+    v = len(node_xy)
+    words = (v + 63) // 64
+    bits = np.zeros((v, words), dtype=np.uint64)
+
+    for u in range(v):
+        x0, y0 = node_xy[u]
+        bits[u, u >> 6] |= np.uint64(1) << np.uint64(u & 63)
+        for w in range(u + 1, v):
+            x1, y1 = node_xy[w]
+            steps = max(abs(x1 - x0), abs(y1 - y0)) * 2
+            blocked = False
+            for s in range(1, steps):
+                frac = s / float(steps)
+                gx = int(round(x0 + frac * (x1 - x0)))
+                gy = int(round(y0 + frac * (y1 - y0)))
+                if bool(wall_mask[gx, gy]):
+                    blocked = True
+                    break
+            if not blocked:
+                bits[u, w >> 6] |= np.uint64(1) << np.uint64(w & 63)
+                bits[w, u >> 6] |= np.uint64(1) << np.uint64(u & 63)
+    return bits
+
+
+def compute_site_affinity(
+    apsp_dist: NDArray[np.float32],
+    site_a_node: int,
+    site_b_node: int,
+) -> NDArray[np.float32]:
+    """Compute signed bombsite affinity xi(v) = (d_B(v) - d_A(v)) / (d_A(v) + d_B(v)) in [-1, 1]."""
+    d_a = np.where(np.isfinite(apsp_dist[:, site_a_node]), apsp_dist[:, site_a_node], 5000.0)
+    d_b = np.where(np.isfinite(apsp_dist[:, site_b_node]), apsp_dist[:, site_b_node], 5000.0)
+    return np.asarray((d_b - d_a) / np.maximum(d_a + d_b, 1.0), dtype=np.float32)
+
+
+def fit_dirichlet_pro_transition_prior(
+    graph: NavGraph,
+    trajectories: list[NDArray[np.int32]],
+    *,
+    stay_prob: float = 0.35,
+    step_scale_units: float = 180.0,
+    concentration_alpha0: float = 10.0,
+) -> tuple[NDArray[np.float64], NDArray[np.int32], NDArray[np.int32], NDArray[np.float64]]:
+    """Estimate CounterStrike-1K empirical meta-transition kernel strictly on valid NavMesh edges.
+
+    Dirichlet smoothing with `concentration_alpha0 * P_phys` strictly preserves exact zero-flux
+    Neumann wall boundaries and directed one-way drop-downs while eliminating isotropic pro-meta
+    misspecification!
+    """
+    fwd_lw_phys, bwd_ip, bwd_idx, _ = graph.build_transitions(
+        stay_prob=stay_prob, step_scale_units=step_scale_units
+    )
+    v = graph.num_nodes
+    fwd_w_phys = np.exp(fwd_lw_phys)
+    edge_counts = np.zeros(graph.num_edges, dtype=np.float64)
+
+    # Map (src, dst) -> incoming edge index k
+    edge_lookup: dict[tuple[int, int], int] = {}
+    for dst in range(v):
+        for k in range(int(graph.indptr[dst]), int(graph.indptr[dst + 1])):
+            edge_lookup[(int(graph.indices[k]), dst)] = k
+
+    for traj in trajectories:
+        arr = np.asarray(traj, dtype=np.int32)
+        for t in range(arr.shape[0] - 1):
+            k_opt = edge_lookup.get((int(arr[t]), int(arr[t + 1])))
+            if k_opt is not None:
+                edge_counts[k_opt] += 1.0
+
+    # Column-normalize outgoing transitions per source node j
+    out_mass = np.zeros(v, dtype=np.float64)
+    unnorm = edge_counts + concentration_alpha0 * fwd_w_phys
+    for k in range(graph.num_edges):
+        out_mass[int(graph.indices[k])] += unnorm[k]
+
+    fwd_lw_pro = np.empty(graph.num_edges, dtype=np.float64)
+    for k in range(graph.num_edges):
+        src = int(graph.indices[k])
+        fwd_lw_pro[k] = math.log(max(unnorm[k] / max(out_mass[src], 1e-12), 1e-12))
+
+    # Synchronize outgoing transpose CSR weights
+    bwd_lw_pro = np.empty(graph.num_edges, dtype=np.float64)
+    for src in range(v):
+        for pos in range(int(bwd_ip[src]), int(bwd_ip[src + 1])):
+            dst = int(bwd_idx[pos])
+            bwd_lw_pro[pos] = fwd_lw_pro[edge_lookup[(src, dst)]]
+    return fwd_lw_pro, bwd_ip, bwd_idx, bwd_lw_pro
