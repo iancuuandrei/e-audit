@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+title: "E-AUDIT: Physics-Grounded Epistemic Auditing & Cross-POV Audio-Visual JEPA for Embodied Multi-Agent POMDPs"
+message: "If you use this software, mathematical framework, or benchmark suite, please cite it using the metadata below."
+type: software
+authors:
+  - family-names: Iancu
+    given-names: Andrei
+repository-code: "https://github.com/iancuuandrei/e-audit"
+url: "https://github.com/iancuuandrei/e-audit"
+license: MIT
+version: "0.1.0"
+date-released: "2026-12-01"
+keywords:
+  - joint-embedding-predictive-architecture
+  - epistemic-auditing
+  - binaural-acoustics
+  - projective-positional-encoding
+  - fokker-planck-filtering
+  - e-processes
+  - ai-safety
+  - anti-cheat
