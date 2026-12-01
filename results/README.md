@@ -11,6 +11,6 @@ This directory tracks reproducible evaluation tables across stratified visibilit
    - Models: Telemetry-only baselines (`HAWK`-style, `YAACS`-style), `E-AUDIT (Tier-0 Self)`, `E-AUDIT (Tier-1 Team-Bounded, Ville E-Process + CUSUM)`, and `Distilled Telemetry Student (<5M)`.
    - Metrics: `Empirical FPR on Clean Pro Test ↓`, `Recall @ FPR=1e-3 ↑`, `Recall @ FPR=1e-4 ↑`, `Mean Detection Delay (rounds) ↓`.
 3. **Table 3 — Silent Team-Comms & Physical Bluff Quantification:**
-   - Mean $\widehat{I}_{\text{comms}}$ (bits/sec) during coordinated executes vs. solo clutches; bluff ranking precision on `bomb_begindefuse -> bomb_abortdefuse` events.
+   - Mean estimated comms rate `I_comms` (bits/sec) during coordinated executes vs. solo clutches; bluff ranking precision on `bomb_begindefuse -> bomb_abortdefuse` events.
 
 *Run `python scripts/evaluate_benchmark.py` to populate results JSON and Markdown/LaTeX tables.*

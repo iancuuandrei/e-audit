@@ -58,33 +58,28 @@ def audit_player_round_ecrt(
     teammate_idx = np.where(rnd.team_num == team_id)[0]
 
     if potentials is None:
-        pot = np.zeros((steps, graph.num_nodes), dtype=np.float64)
+        empty_sound = np.zeros((0, 3), dtype=np.float32)
+        step_sounds: list[tuple[NDArray[np.float32], list[str]]] = []
+        e_alive = rnd.alive[:, target_enemy_slot]
+        e_fire = rnd.is_firing[:, target_enemy_slot]
+        e_foot = rnd.is_footstep[:, target_enemy_slot]
+        e_pos = rnd.positions[:, target_enemy_slot]
         for t in range(steps):
-            # Gather audible enemy sounds (footsteps + gunfire) for Team A's envelope
-            sound_pos: list[NDArray[np.float32]] = []
-            sound_kinds: list[str] = []
-            if bool(rnd.alive[t, target_enemy_slot]):
-                if bool(rnd.is_firing[t, target_enemy_slot]):
-                    sound_pos.append(rnd.positions[t, target_enemy_slot])
-                    sound_kinds.append("gunshot")
-                elif bool(rnd.is_footstep[t, target_enemy_slot]):
-                    sound_pos.append(rnd.positions[t, target_enemy_slot])
-                    sound_kinds.append("footstep")
-            s_arr = (
-                np.stack(sound_pos, axis=0)
-                if sound_pos
-                else np.zeros((0, 3), dtype=np.float32)
-            )
-            pot[t] = envelope.team_feynman_kac_potential(
-                graph.coords,
-                rnd.positions[t, teammate_idx],
-                rnd.yaws_deg[t, teammate_idx],
-                rnd.alive[t, teammate_idx],
-                rnd.flash_duration[t, teammate_idx],
-                rnd.smoke_centers[t],
-                audible_sound_positions=s_arr,
-                audible_sound_kinds=sound_kinds,
-            )
+            if bool(e_alive[t]) and bool(e_fire[t]):
+                step_sounds.append((e_pos[t : t + 1], ["gunshot"]))
+            elif bool(e_alive[t]) and bool(e_foot[t]):
+                step_sounds.append((e_pos[t : t + 1], ["footstep"]))
+            else:
+                step_sounds.append((empty_sound, []))
+        pot = envelope.team_potentials_round(
+            graph.coords,
+            rnd.positions[:, teammate_idx, :],
+            rnd.yaws_deg[:, teammate_idx],
+            rnd.alive[:, teammate_idx],
+            rnd.flash_duration[:, teammate_idx],
+            rnd.smoke_centers,
+            step_sounds=step_sounds,
+        )
     else:
         pot = potentials
 

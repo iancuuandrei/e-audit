@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 from numpy.typing import NDArray
 
-from e_audit.native.accel import cusum_batch, eprocess_max_log_wealth
+from e_audit.native.accel import cusum_batch, eprocess_max_log_wealth, mixture_and_esr_batch
 
 
 @dataclass(frozen=True)
@@ -132,22 +132,8 @@ def sparse_toggle_mixture_eprocess(
     M_R^mix = sum_k w_k prod_{r=1}^R [(1 - rho_k) + rho_k * E_r], where E_{H0}[M_R^mix] = 1.
     Returns running maximum log-wealth per sequence (shape (B,)).
     """
-    e = np.asarray(round_evalues, dtype=np.float64)
-    if e.ndim != 2:
-        raise ValueError(f"Expected 2D array (B, R), got {e.shape}")
-    bsz, n_rounds = e.shape
-    weights = np.array([1.0 / ((k + 1) ** 2) for k in range(len(toggle_grid))], dtype=np.float64)
-    weights /= weights.sum()
-
-    log_terms = np.empty((len(toggle_grid), bsz, n_rounds), dtype=np.float64)
-    for k, rho in enumerate(toggle_grid):
-        step_e = np.maximum(1e-12, (1.0 - rho) + rho * e)
-        log_terms[k] = math.log(weights[k]) + np.cumsum(np.log(step_e), axis=1)
-
-    # Log-sum-exp across mixture components at every round r
-    m_max = np.max(log_terms, axis=0)
-    mix_log_wealth = m_max + np.log(np.sum(np.exp(log_terms - m_max[None, :, :]), axis=0))
-    return np.asarray(np.maximum(0.0, np.max(mix_log_wealth, axis=1)), dtype=np.float64)
+    out_mix, _ = mixture_and_esr_batch(round_evalues, toggle_grid=toggle_grid)
+    return out_mix
 
 
 def e_shiryaev_roberts(round_evalues: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -156,16 +142,8 @@ def e_shiryaev_roberts(round_evalues: NDArray[np.float64]) -> NDArray[np.float64
     Stopping at R_r >= 1/alpha guarantees Average Run Length to False Alarm ARL_0 >= 1/alpha,
     catching tournament-only ESP bursts without prior clean matches diluting wealth.
     """
-    e = np.asarray(round_evalues, dtype=np.float64)
-    if e.ndim != 2:
-        raise ValueError(f"Expected 2D array (B, R), got {e.shape}")
-    bsz, n_rounds = e.shape
-    max_sr = np.zeros(bsz, dtype=np.float64)
-    curr = np.zeros(bsz, dtype=np.float64)
-    for r in range(n_rounds):
-        curr = (curr + 1.0) * np.maximum(e[:, r], 0.0)
-        max_sr = np.maximum(max_sr, curr)
-    return max_sr
+    _, out_esr = mixture_and_esr_batch(round_evalues)
+    return out_esr
 
 
 def no_free_advantage_bound(

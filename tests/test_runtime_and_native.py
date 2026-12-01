@@ -9,15 +9,22 @@ import pytest
 import torch
 
 from e_audit.config import MODEL_PRESETS
-from e_audit.models.scorer import NeuralOccludedActionScorer
+from e_audit.models.schrodinger_bridge import NavMeshSchrodingerBridge
+from e_audit.models.scorer import NeuralOccludedActionScorer, occluded_crosshair_alignment_score
 from e_audit.native.accel import (
     csr_log_transition_step,
     cusum_batch,
     eprocess_max_log_wealth,
+    mixture_and_esr_batch,
     mu_law_quantize_np,
     native_available,
+    nav_build_transitions,
+    nearest_nodes_batch,
+    occluded_align_scores_native,
+    sb_sample_round_native,
 )
 from e_audit.physics.navmesh import build_grid_navgraph
+from e_audit.physics.sensor_envelope import PhysicalSensorEnvelope
 from e_audit.runtime.checkpointing import (
     CheckpointDigestMismatchError,
     ConfigMismatchError,
@@ -81,4 +88,83 @@ def test_native_cpp_matches_numpy_reference_bit_closely() -> None:
     q_py = mu_law_quantize_np(vals, use_native=False)
     q_cpp = mu_law_quantize_np(vals, use_native=True)
     assert np.array_equal(q_py, q_cpp)
+
+    # Sparse-Toggle Mixture + e-Shiryaev-Roberts parity
+    ev = np.exp(rng.normal(0.0, 0.35, size=(64, 30))).astype(np.float64)
+    mix_py, esr_py = mixture_and_esr_batch(ev, use_native=False)
+    mix_cpp, esr_cpp = mixture_and_esr_batch(ev, use_native=True)
+    assert np.allclose(mix_py, mix_cpp, atol=1e-10)
+    assert np.allclose(esr_py, esr_cpp, atol=1e-9)
+
+    # NavMesh transition builder + nearest nodes parity
+    f_py, bip_py, bidx_py, blw_py = nav_build_transitions(
+        graph.indptr, graph.indices, graph.edge_dists, use_native=False
+    )
+    f_cpp, bip_cpp, bidx_cpp, blw_cpp = nav_build_transitions(
+        graph.indptr, graph.indices, graph.edge_dists, use_native=True
+    )
+    assert np.allclose(f_py, f_cpp, atol=1e-12)
+    assert np.array_equal(bip_py, bip_cpp)
+    assert np.array_equal(bidx_py, bidx_cpp)
+    assert np.allclose(blw_py, blw_cpp, atol=1e-12)
+
+    q_pts = rng.uniform(-600.0, 600.0, size=(64, 3)).astype(np.float32)
+    nn_py = nearest_nodes_batch(q_pts, graph.coords, use_native=False)
+    nn_cpp = nearest_nodes_batch(q_pts, graph.coords, use_native=True)
+    assert np.array_equal(nn_py, nn_cpp)
+
+    # Full-round Team-Union Feynman-Kac potential parity
+    cfg = MODEL_PRESETS["tiny"]
+    env = PhysicalSensorEnvelope(cfg)
+    steps, k_team = 12, 5
+    team_pos = rng.uniform(-500.0, 500.0, size=(steps, k_team, 3)).astype(np.float32)
+    team_yaws = rng.uniform(-180.0, 180.0, size=(steps, k_team)).astype(np.float32)
+    team_alive = rng.random((steps, k_team)) > 0.2
+    team_flash = (rng.random((steps, k_team)) > 0.85).astype(np.float32) * 1.5
+    smokes = [
+        rng.uniform(-300.0, 300.0, size=(2, 3)).astype(np.float32)
+        if t % 3 == 0
+        else np.zeros((0, 3), dtype=np.float32)
+        for t in range(steps)
+    ]
+    sounds = [
+        (rng.uniform(-400.0, 400.0, size=(1, 3)).astype(np.float32), ["footstep"])
+        if t % 2 == 0
+        else (np.zeros((0, 3), dtype=np.float32), [])
+        for t in range(steps)
+    ]
+    pot_py = env.team_potentials_round(
+        graph.coords, team_pos, team_yaws, team_alive, team_flash, smokes,
+        step_sounds=sounds, use_native=False,
+    )
+    pot_cpp = env.team_potentials_round(
+        graph.coords, team_pos, team_yaws, team_alive, team_flash, smokes,
+        step_sounds=sounds, use_native=True,
+    )
+    assert np.allclose(pot_py, pot_cpp, atol=1e-5)
+
+    # Fused Schrodinger Bridge log_gamma parity
+    bridge = NavMeshSchrodingerBridge(graph)
+    _, _, lg_py = bridge.forward_backward(pot_py)
+    pin_arr = np.full(steps, -1, dtype=np.int32)
+    sb_res = sb_sample_round_native(
+        graph.indptr, graph.indices, bridge.fwd_log_w,
+        bridge.bwd_indptr, bridge.bwd_indices, bridge.bwd_log_w,
+        pot_py, pin_nodes_arr=pin_arr, num_samples=16, seed=7, return_log_gamma=True,
+    )
+    assert sb_res is not None and sb_res[1] is not None
+    assert np.allclose(lg_py, sb_res[1], atol=1e-9)
+
+    # Fused occluded crosshair alignment score parity
+    p_pos = rng.uniform(-500.0, 500.0, size=(steps, 3)).astype(np.float32)
+    p_yaw = rng.uniform(-180.0, 180.0, size=(steps,)).astype(np.float32)
+    p_pitch = rng.uniform(-20.0, 20.0, size=(steps,)).astype(np.float32)
+    e_trajs = rng.uniform(-500.0, 500.0, size=(65, steps, 3)).astype(np.float32)
+    occ = rng.random(steps) > 0.25
+    sc_cpp = occluded_align_scores_native(p_pos, p_yaw, p_pitch, e_trajs, occ, use_native=True)
+    sc_py = occluded_crosshair_alignment_score(
+        p_pos, p_yaw, p_pitch, e_trajs, occ, use_native=False
+    )
+    assert sc_cpp is not None
+    assert np.allclose(sc_cpp, sc_py, atol=1e-5)
     assert native_available() is True

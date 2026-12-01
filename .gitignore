@@ -9,10 +9,10 @@ build/
 .mypy_cache/
 .ruff_cache/
 .ipynb_checkpoints/
-runs/
-checkpoints/
-data/
-cache/
+/runs/
+/checkpoints/
+/data/
+/cache/
 *.pt
 *.pth
 *.tar

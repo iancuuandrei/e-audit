@@ -13,6 +13,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from e_audit.config import EAuditConfig
+from e_audit.native.accel import team_potentials_round_native
 
 
 @dataclass
@@ -75,6 +76,15 @@ class PhysicalSensorEnvelope:
         cos_ang = (dx * fwd_x + dy * fwd_y) / np.maximum(dist, 1e-6)
         return np.asarray((dist > 16.0) & (cos_ang >= math.cos(math.radians(half_fov_deg))))
 
+    def sound_half_range(self, sound_kind: str) -> float:
+        """Return calibrated acoustic half-range in Hammer units for a sound category."""
+        return {
+            "footstep": self.footstep_half_range,
+            "gunshot": self.gunshot_half_range,
+            "reload": self.reload_half_range,
+            "bomb": self.reload_half_range,
+        }.get(sound_kind, self.footstep_half_range)
+
     def acoustic_audibility_prob(
         self,
         distances: NDArray[np.float32],
@@ -84,12 +94,7 @@ class PhysicalSensorEnvelope:
         flash_duration: float = 0.0,
     ) -> NDArray[np.float64]:
         """Probability that a sound cue at `distances` is audibly localizable above masking."""
-        base_range = {
-            "footstep": self.footstep_half_range,
-            "gunshot": self.gunshot_half_range,
-            "reload": self.reload_half_range,
-            "bomb": self.reload_half_range,
-        }.get(sound_kind, self.footstep_half_range)
+        base_range = self.sound_half_range(sound_kind)
 
         eff_range = max(120.0, base_range - self.masking_penalty_per_shot * competing_gunshots)
         if flash_duration > 0.25:
@@ -156,3 +161,96 @@ class PhysicalSensorEnvelope:
                 potential -= p_heard * np.clip(log_lik + 3.0, 0.0, 4.0)
 
         return potential
+
+    def team_potentials_round(
+        self,
+        node_coords: NDArray[np.float32],
+        team_positions: NDArray[np.float32],
+        team_yaws_deg: NDArray[np.float32],
+        team_alive: NDArray[np.bool_],
+        team_flash: NDArray[np.float32],
+        smoke_centers_per_step: list[NDArray[np.float32]],
+        *,
+        step_sounds: list[tuple[NDArray[np.float32], list[str]]] | None = None,
+        los_clear_matrix: NDArray[np.bool_] | None = None,
+        half_fov_deg: float = 53.13,
+        use_native: bool = True,
+    ) -> NDArray[np.float64]:
+        """Compute full-round (T, V) Team-Union Feynman-Kac potentials in ONE C++20 OpenMP pass."""
+        steps = team_positions.shape[0]
+        if los_clear_matrix is None and use_native:
+            smoke_offsets = np.zeros(steps + 1, dtype=np.int32)
+            smoke_chunks: list[NDArray[np.float32]] = []
+            for t in range(steps):
+                sc = smoke_centers_per_step[t]
+                smoke_offsets[t + 1] = smoke_offsets[t] + sc.shape[0]
+                if sc.shape[0] > 0:
+                    smoke_chunks.append(np.ascontiguousarray(sc, dtype=np.float32))
+            smoke_xyz = (
+                np.concatenate(smoke_chunks, axis=0)
+                if smoke_chunks
+                else np.zeros((0, 3), dtype=np.float32)
+            )
+
+            sound_offsets = np.zeros(steps + 1, dtype=np.int32)
+            sound_chunks: list[NDArray[np.float32]] = []
+            range_chunks: list[float] = []
+            if step_sounds is not None:
+                for t in range(steps):
+                    s_pos, s_kinds = step_sounds[t]
+                    sound_offsets[t + 1] = sound_offsets[t] + s_pos.shape[0]
+                    if s_pos.shape[0] > 0:
+                        sound_chunks.append(np.ascontiguousarray(s_pos, dtype=np.float32))
+                        range_chunks.extend(self.sound_half_range(k) for k in s_kinds)
+            else:
+                sound_offsets[:] = 0
+
+            sound_xyz = (
+                np.concatenate(sound_chunks, axis=0)
+                if sound_chunks
+                else np.zeros((0, 3), dtype=np.float32)
+            )
+            sound_ranges = (
+                np.asarray(range_chunks, dtype=np.float32)
+                if range_chunks
+                else np.zeros((0,), dtype=np.float32)
+            )
+
+            native_out = team_potentials_round_native(
+                node_coords,
+                team_positions,
+                team_yaws_deg,
+                team_alive,
+                team_flash,
+                smoke_xyz,
+                smoke_offsets,
+                sound_xyz,
+                sound_ranges,
+                sound_offsets,
+                smoke_radius=self.cfg.smoke_radius_units,
+                los_killing_potential=self.cfg.los_killing_potential,
+                acoustic_sigma=self.cfg.acoustic_sigma_units,
+                half_fov_deg=half_fov_deg,
+                use_native=True,
+            )
+            if native_out is not None:
+                return native_out
+
+        v = node_coords.shape[0]
+        pot = np.zeros((steps, v), dtype=np.float64)
+        for t in range(steps):
+            s_pos_t = step_sounds[t][0] if step_sounds is not None else None
+            s_kinds_t = step_sounds[t][1] if step_sounds is not None else None
+            los_t = los_clear_matrix[t] if los_clear_matrix is not None else None
+            pot[t] = self.team_feynman_kac_potential(
+                node_coords,
+                team_positions[t],
+                team_yaws_deg[t],
+                team_alive[t],
+                team_flash[t],
+                smoke_centers_per_step[t],
+                los_clear_matrix=los_t,
+                audible_sound_positions=s_pos_t,
+                audible_sound_kinds=s_kinds_t,
+            )
+        return pot

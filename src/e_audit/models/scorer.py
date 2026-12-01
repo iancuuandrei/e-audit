@@ -16,6 +16,7 @@ from numpy.typing import NDArray
 from torch import nn
 
 from e_audit.config import EAuditConfig
+from e_audit.native.accel import occluded_align_scores_native
 
 
 def count_parameters(model: nn.Module, *, trainable_only: bool = True) -> int:
@@ -31,6 +32,7 @@ def occluded_crosshair_alignment_score(
     occluded_mask: NDArray[np.bool_],
     *,
     sharpness_deg: float = 12.0,
+    use_native: bool = True,
 ) -> NDArray[np.float64]:
     """Zero-parameter server-native occluded wall-tracking & pre-aim alignment statistic.
 
@@ -51,6 +53,18 @@ def occluded_crosshair_alignment_score(
     mask = np.asarray(occluded_mask, dtype=np.bool_)
     if not np.any(mask):
         return np.zeros(k_cand, dtype=np.float64)
+
+    if use_native:
+        native_out = occluded_align_scores_native(
+            player_pos,
+            player_yaw_deg,
+            player_pitch_deg,
+            enemy_trajs,
+            mask,
+            sharpness_deg=sharpness_deg,
+        )
+        if native_out is not None:
+            return native_out
 
     yaw = np.deg2rad(player_yaw_deg[mask])
     pitch = np.deg2rad(player_pitch_deg[mask])

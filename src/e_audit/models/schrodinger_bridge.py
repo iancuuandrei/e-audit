@@ -12,7 +12,7 @@ from __future__ import annotations
 import numpy as np
 from numpy.typing import NDArray
 
-from e_audit.native.accel import csr_log_transition_step
+from e_audit.native.accel import csr_log_transition_step, sb_sample_round_native
 from e_audit.physics.navmesh import NavGraph
 
 
@@ -34,10 +34,12 @@ class NavMeshSchrodingerBridge:
         step_scale_units: float = 180.0,
     ) -> None:
         self.graph = graph
-        self.fwd_log_w = graph.build_log_transition_weights(
-            stay_prob=stay_prob, step_scale_units=step_scale_units
-        )
-        self.bwd_indptr, self.bwd_indices, self.bwd_log_w = graph.transpose_csr(self.fwd_log_w)
+        (
+            self.fwd_log_w,
+            self.bwd_indptr,
+            self.bwd_indices,
+            self.bwd_log_w,
+        ) = graph.build_transitions(stay_prob=stay_prob, step_scale_units=step_scale_units)
 
     def forward_backward(
         self,
@@ -147,6 +149,32 @@ class NavMeshSchrodingerBridge:
             log_gamma: (T, V) smoothed posterior log-marginals for forensic minimap rendering.
         """
         steps, v = potentials.shape
+        pin_arr: NDArray[np.int32] | None = None
+        if pin_nodes:
+            pin_arr = np.full(steps, -1, dtype=np.int32)
+            for t_k, n_k in pin_nodes.items():
+                if 0 <= int(t_k) < steps:
+                    pin_arr[int(t_k)] = int(n_k)
+
+        native_res = sb_sample_round_native(
+            self.graph.indptr,
+            self.graph.indices,
+            self.fwd_log_w,
+            self.bwd_indptr,
+            self.bwd_indices,
+            self.bwd_log_w,
+            potentials,
+            pin_nodes_arr=pin_arr,
+            prior_log_prob=prior_log_prob,
+            num_samples=num_samples,
+            seed=seed,
+            return_log_gamma=True,
+        )
+        if native_res is not None:
+            node_trajs, log_gamma_opt = native_res
+            assert log_gamma_opt is not None
+            return node_trajs, self.graph.coords[node_trajs], log_gamma_opt
+
         log_alpha, _log_beta, log_gamma = self.forward_backward(
             potentials, pin_nodes=pin_nodes, prior_log_prob=prior_log_prob
         )
