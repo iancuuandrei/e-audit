@@ -20,6 +20,25 @@ from e_audit.native.accel import pmbm_exact5_batch
 MODE_NAMES: tuple[str, ...] = ("still", "walk", "run")
 MODE_EMITS_FOOTSTEP: NDArray[np.float64] = np.array([0.0, 0.0, 0.92], dtype=np.float64)
 
+_IMPOSSIBLE_LOG_LIK: float = -1e30
+_FINITE_LOG_LIK_BOUND: float = 1e6
+
+
+def _sanitize_log_lik(arr: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Sanitize NaN / +/-Inf / extreme log-likelihood entries without destroying valid rankings."""
+    raw = np.asarray(arr, dtype=np.float64)
+    is_nan = np.isnan(raw)
+    is_neginf = np.isneginf(raw)
+    is_posinf = np.isposinf(raw)
+    finite_clipped = np.clip(
+        np.where(np.isfinite(raw), raw, 0.0),
+        -_FINITE_LOG_LIK_BOUND,
+        _FINITE_LOG_LIK_BOUND,
+    )
+    out = np.where(is_posinf, _FINITE_LOG_LIK_BOUND, finite_clipped)
+    out = np.where(is_nan | is_neginf, _IMPOSSIBLE_LOG_LIK, out)
+    return np.ascontiguousarray(out, dtype=np.float64)
+
 
 class Exact5PMBMFilter:
     """Exact permutation-enumerated multi-enemy association + 3-mode IMM silence filter."""
@@ -51,26 +70,46 @@ class Exact5PMBMFilter:
 
         Args:
             log_lik_matrix: (N, N) matrix where entry (i, j) = log likelihood of assigning
-                enemy track i to observation/hypothesis j (N <= 5).
+                enemy track i to observation/hypothesis j (1 <= N <= max_enemies).
         Returns:
             perm_probs: (N!,) normalized probability over every global assignment permutation.
             marginal_assign: (N, N) doubly stochastic marginal assignment matrix.
         """
-        n = int(log_lik_matrix.shape[0])
-        if log_lik_matrix.shape != (n, n) or n > self.max_enemies:
-            raise ValueError(f"Expected square (N, N) with N <= {self.max_enemies}")
+        raw = np.asarray(log_lik_matrix, dtype=np.float64)
+        if raw.ndim != 2 or raw.shape[0] != raw.shape[1]:
+            raise ValueError(
+                f"Expected square 2D (N, N) with 1 <= N <= {self.max_enemies}, got {raw.shape}"
+            )
+        n = int(raw.shape[0])
+        if not (1 <= n <= self.max_enemies):
+            raise ValueError(
+                f"Expected square (N, N) with 1 <= N <= {self.max_enemies}, got {raw.shape}"
+            )
 
+        ll = _sanitize_log_lik(raw)
         perms = self.perms[n]  # (N!, N)
+        n_perms = perms.shape[0]
         rows = np.arange(n)[None, :]
         # Exact log-weight of every permutation in one vectorized lookup
-        perm_log_w = np.sum(log_lik_matrix[rows, perms], axis=1)  # (N!,)
+        perm_log_w = np.sum(ll[rows, perms], axis=1)  # (N!,)
         m = float(np.max(perm_log_w))
-        perm_probs = np.exp(perm_log_w - m)
-        perm_probs /= float(np.sum(perm_probs))
+        if not math.isfinite(m) or m <= _IMPOSSIBLE_LOG_LIK * 0.5:
+            # All permutations are impossible / NaN -> uniform doubly stochastic fallback.
+            perm_probs = np.full(n_perms, 1.0 / float(n_perms), dtype=np.float64)
+        else:
+            shifted = np.clip(perm_log_w - m, -700.0, 0.0)
+            weights = np.exp(shifted)
+            total = float(np.sum(weights))
+            if not math.isfinite(total) or total <= 0.0:
+                perm_probs = np.full(n_perms, 1.0 / float(n_perms), dtype=np.float64)
+            else:
+                perm_probs = np.asarray(weights / total, dtype=np.float64)
 
         marginal = np.zeros((n, n), dtype=np.float64)
-        for p_idx in range(perms.shape[0]):
+        for p_idx in range(n_perms):
             w = float(perm_probs[p_idx])
+            if w == 0.0:
+                continue
             for i in range(n):
                 marginal[i, int(perms[p_idx, i])] += w
         return perm_probs, marginal
@@ -82,14 +121,33 @@ class Exact5PMBMFilter:
         use_native: bool = True,
     ) -> NDArray[np.float64]:
         """Compute exact N! marginal assignments for `(B, N, N)` via C++20 (~238x faster!)."""
+        raw = np.asarray(log_lik_batch, dtype=np.float64)
+        if raw.ndim != 3 or raw.shape[1] != raw.shape[2]:
+            raise ValueError(
+                f"Expected (B, N, N) with 1 <= N <= {self.max_enemies}, got {raw.shape}"
+            )
+        b, n, _ = raw.shape
+        if not (1 <= n <= self.max_enemies):
+            raise ValueError(
+                f"Expected (B, N, N) with 1 <= N <= {self.max_enemies}, got {raw.shape}"
+            )
+        if b == 0:
+            return np.empty((0, n, n), dtype=np.float64)
+
+        sanitized = _sanitize_log_lik(raw)
         if use_native:
-            res = pmbm_exact5_batch(log_lik_batch, use_native=True)
-            if res is not None:
-                return res
-        b, n, _ = log_lik_batch.shape
+            # Guard all-impossible slices (where every permutation sums to <= -1e30)
+            # before handing to native C++ so degenerate matrices match uniform fallback cleanly.
+            res = pmbm_exact5_batch(sanitized, use_native=True)
+            if res is not None and np.all(np.isfinite(res)):
+                row_sums = np.sum(res, axis=-1)
+                col_sums = np.sum(res, axis=-2)
+                if np.allclose(row_sums, 1.0, atol=1e-6) and np.allclose(col_sums, 1.0, atol=1e-6):
+                    return res
+
         out = np.empty((b, n, n), dtype=np.float64)
         for i in range(b):
-            _, out[i] = self.exact_association_posteriors(log_lik_batch[i])
+            _, out[i] = self.exact_association_posteriors(sanitized[i])
         return out
 
     def update_imm_mode_with_silence(
@@ -102,8 +160,19 @@ class Exact5PMBMFilter:
         """Bayesian IMM mode update: hearing NO footstep when audibility_prob is high
         sharply shifts posterior mass away from `run` toward `{still, walk}`!
         """
-        prior = prev_mode_probs @ self.mode_trans
-        p_aud = max(0.0, min(1.0, float(audibility_prob)))
+        prev = np.asarray(prev_mode_probs, dtype=np.float64)
+        if prev.shape != (3,):
+            raise ValueError(f"Expected prev_mode_probs shape (3,), got {prev.shape}")
+        prev = np.maximum(np.nan_to_num(prev, nan=0.0, posinf=0.0, neginf=0.0), 0.0)
+        prev_sum = float(np.sum(prev))
+        if not math.isfinite(prev_sum) or prev_sum <= 1e-12:
+            prev = np.full(3, 1.0 / 3.0, dtype=np.float64)
+        else:
+            prev = prev / prev_sum
+
+        prior = prev @ self.mode_trans
+        aud = float(audibility_prob)
+        p_aud = 0.0 if math.isnan(aud) else max(0.0, min(1.0, aud))
         # P(footstep_heard | mode) = audibility_prob * MODE_EMITS_FOOTSTEP[mode]
         p_emit = p_aud * MODE_EMITS_FOOTSTEP
         lik = p_emit if footstep_heard else (1.0 - p_emit)

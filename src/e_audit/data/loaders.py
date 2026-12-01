@@ -81,39 +81,240 @@ _CS1K_STATE_COLS: tuple[str, ...] = (
 _CS1K_ACTION_COLS: tuple[str, ...] = ("tick", "player_id", "walk", "fire")
 
 
+_NULL_SENTINELS: frozenset[str] = frozenset(
+    {"", "none", "nan", "<na>", "nat", "inf", "-inf", "+inf", "null"}
+)
+_I64_SAFE_BOUND: float = 4.5e18
+
+
 def _norm_sid(val: Any) -> str:
-    """Normalize steamid / anonymized player string (strips trailing `.0` from float coercion)."""
-    s = str(val).strip()
-    if s.endswith(".0") and s[:-2].isdigit():
-        return s[:-2]
+    """Normalize steamid / anonymized player string (strips trailing `.0` & null sentinels)."""
+    if val is None or isinstance(val, bool):
+        return ""
+    if isinstance(val, (int, np.integer)):
+        return str(int(val))
+    if isinstance(val, (float, np.floating)):
+        f = float(val)
+        if not math.isfinite(f):
+            return ""
+        if f.is_integer() and abs(f) < 1e18:
+            return str(int(f))
+        s = str(f).strip()
+    else:
+        s = str(val).strip()
+    if s.lower() in _NULL_SENTINELS:
+        return ""
+    if s.endswith(".0"):
+        head = s[:-2]
+        if head.isdigit() or (head.startswith("-") and head[1:].isdigit()):
+            return head
     return s
 
 
 def _col_f32(df: Any, col: str, default: float = 0.0) -> NDArray[np.float32]:
+    import pandas as pd  # type: ignore[import-untyped]
+
+    n = len(df)
+    if n == 0:
+        return np.empty(0, dtype=np.float32)
     if col not in df.columns:
-        return np.full(len(df), default, dtype=np.float32)
-    arr = df[col].astype("float64").fillna(default).to_numpy(dtype=np.float32)
-    clean = np.nan_to_num(arr, nan=default, posinf=default, neginf=default)
+        return np.full(n, default, dtype=np.float32)
+    arr = pd.to_numeric(df[col], errors="coerce").to_numpy(
+        dtype=np.float64, na_value=float(default)
+    )
+    clean = np.nan_to_num(arr, nan=float(default), posinf=float(default), neginf=float(default))
     return np.asarray(clean, dtype=np.float32)
 
 
+def _parse_bool_scalar(v: Any, default: bool) -> bool:
+    if v is None:
+        return default
+    if isinstance(v, (bool, np.bool_)):
+        return bool(v)
+    if isinstance(v, (int, np.integer)):
+        return int(v) != 0
+    if isinstance(v, (float, np.floating)):
+        f = float(v)
+        return default if not math.isfinite(f) else (f != 0.0)
+    if isinstance(v, str):
+        low = v.strip().lower()
+        if low in {"true", "1", "1.0", "yes", "t"}:
+            return True
+        if low in {"false", "0", "0.0", "no", "f"} or low in _NULL_SENTINELS:
+            return False
+        return default
+    return default
+
+
 def _col_bool(df: Any, col: str, default: bool = False) -> NDArray[np.bool_]:
+    n = len(df)
+    if n == 0:
+        return np.empty(0, dtype=np.bool_)
     if col not in df.columns:
-        return np.full(len(df), default, dtype=np.bool_)
-    # Handles PyArrow nullable boolean (<NA>), float NaN, object None, and int 0/1 safely
-    ser = df[col].astype("object").where(df[col].notna(), default)
-    return np.asarray([bool(v) for v in ser.tolist()], dtype=np.bool_)
+        return np.full(n, default, dtype=np.bool_)
+    # Handles PyArrow nullable boolean (<NA>), float NaN, object None, strings, and int 0/1 safely
+    ser = df[col].astype("object").where(df[col].notna(), None)
+    return np.asarray([_parse_bool_scalar(v, default) for v in ser.tolist()], dtype=np.bool_)
 
 
 def _col_i64(df: Any, col: str, default: int = 0) -> NDArray[np.int64]:
+    import pandas as pd  # type: ignore[import-untyped]
+
+    n = len(df)
+    if n == 0:
+        return np.empty(0, dtype=np.int64)
     if col not in df.columns:
-        return np.full(len(df), default, dtype=np.int64)
-    arr = df[col].astype("float64").fillna(float(default)).to_numpy(dtype=np.float64)
+        return np.full(n, default, dtype=np.int64)
+    s = df[col]
+    if pd.api.types.is_integer_dtype(s.dtype) and not bool(s.isna().any()):
+        return np.asarray(s.to_numpy(dtype=np.int64), dtype=np.int64)
+    arr = pd.to_numeric(s, errors="coerce").to_numpy(dtype=np.float64, na_value=float(default))
     arr = np.nan_to_num(arr, nan=float(default), posinf=float(default), neginf=float(default))
+    arr = np.clip(arr, -_I64_SAFE_BOUND, _I64_SAFE_BOUND)
     return np.asarray(arr, dtype=np.int64)
 
 
+def _finite_xyz_mask(df: Any, x_col: str, y_col: str, z_col: str) -> NDArray[np.bool_]:
+    import pandas as pd  # type: ignore[import-untyped]
+
+    n = len(df)
+    if n == 0:
+        return np.empty(0, dtype=np.bool_)
+    mask = np.ones(n, dtype=np.bool_)
+    for c in (x_col, y_col, z_col):
+        if c not in df.columns:
+            mask[:] = False
+            break
+        vals = pd.to_numeric(df[c], errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
+        mask &= np.isfinite(vals)
+    return mask
+
+
+def _dedup_tick_player_order(
+    sub_v: Any,
+    t_idx: NDArray[np.int64],
+    p_idx: NDArray[np.int64],
+    *,
+    alive_col: str,
+    x_col: str,
+    y_col: str,
+    z_col: str,
+) -> NDArray[np.intp]:
+    """Return deduplicated row indices choosing the highest-quality row per `(t_idx, p_idx)`."""
+    n = int(t_idx.shape[0])
+    if n <= 1:
+        return np.arange(n, dtype=np.intp)
+    pair_key = t_idx.astype(np.int64) * 16 + p_idx.astype(np.int64)
+    if int(np.unique(pair_key).shape[0]) == n:
+        return np.arange(n, dtype=np.intp)
+
+    t_nums = _col_i64(sub_v, "team_num", 0)
+    valid_team = (t_nums == 2) | (t_nums == 3)
+    alive_v = _col_bool(sub_v, alive_col, default=False)
+    finite_pos = _finite_xyz_mask(sub_v, x_col, y_col, z_col)
+    quality = (
+        valid_team.astype(np.int8) * 4
+        + alive_v.astype(np.int8) * 2
+        + finite_pos.astype(np.int8)
+    )
+    order = np.lexsort((-quality, pair_key))
+    sorted_keys = pair_key[order]
+    first_mask = np.empty(n, dtype=np.bool_)
+    first_mask[0] = True
+    first_mask[1:] = sorted_keys[1:] != sorted_keys[:-1]
+    return np.asarray(order[first_mask], dtype=np.intp)
+
+
+def _select_top_players(
+    norm_ids: list[str],
+    team_nums: NDArray[np.int64],
+    alive_flags: NDArray[np.bool_],
+    *,
+    priority_ids: set[str] | frozenset[str] = frozenset(),
+    max_players: int = 10,
+) -> list[str]:
+    """Select up to `max_players` active players, ALWAYS prioritizing `priority_ids` (cheaters)."""
+    total_rows: dict[str, int] = {}
+    valid_team_rows: dict[str, int] = {}
+    alive_rows: dict[str, int] = {}
+    for sid, tn, al in zip(norm_ids, team_nums.tolist(), alive_flags.tolist(), strict=False):
+        if not sid:
+            continue
+        total_rows[sid] = total_rows.get(sid, 0) + 1
+        if tn in (2, 3):
+            valid_team_rows[sid] = valid_team_rows.get(sid, 0) + 1
+        if al:
+            alive_rows[sid] = alive_rows.get(sid, 0) + 1
+
+    all_sids = sorted(total_rows.keys())
+    if len(all_sids) <= max_players:
+        return all_sids
+
+    # Verified cheaters present in the match are NEVER silently dropped by sorted(...)[:10]
+    present_priority = sorted(s for s in all_sids if s in priority_ids)[:max_players]
+    selected_set = set(present_priority)
+    rem = max_players - len(present_priority)
+    if rem > 0:
+        others = [s for s in all_sids if s not in selected_set]
+        others.sort(
+            key=lambda s: (
+                0 if valid_team_rows.get(s, 0) > 0 else 1,
+                -alive_rows.get(s, 0),
+                -valid_team_rows.get(s, 0),
+                -total_rows.get(s, 0),
+                s,
+            )
+        )
+        selected_set.update(others[:rem])
+    return sorted(selected_set)
+
+
+def _json_list(meta: dict[str, Any], key: str) -> list[Any]:
+    val = meta.get(key)
+    return val if isinstance(val, list) else []
+
+
+def _extract_cs2cd_map_name(meta: dict[str, Any]) -> str:
+    info = meta.get("CSstats_info")
+    info_dict: dict[str, Any] = {}
+    if isinstance(info, dict):
+        info_dict = info
+    elif isinstance(info, list):
+        for item in info:
+            if isinstance(item, dict):
+                info_dict = item
+                break
+    raw_map = info_dict.get("map")
+    if raw_map is None:
+        return "unknown"
+    name = str(raw_map).strip()
+    return name if name and name.lower() not in _NULL_SENTINELS else "unknown"
+
+
+def _extract_cs2cd_cheater_ids(meta: dict[str, Any]) -> set[str]:
+    raw = meta.get("cheaters")
+    if isinstance(raw, dict):
+        items: list[Any] = [raw]
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        items = []
+    out: set[str] = set()
+    for c in items:
+        if isinstance(c, dict):
+            sid = _norm_sid(c.get("steamid"))
+        elif isinstance(c, (str, int, float)):
+            sid = _norm_sid(c)
+        else:
+            sid = ""
+        if sid:
+            out.add(sid)
+    return out
+
+
 def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
     try:
         f = float(val)
         return f if math.isfinite(f) else default
@@ -122,9 +323,15 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
 
 
 def _safe_int(val: Any, default: int = -1) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, (int, np.integer)):
+        return int(val)
     try:
         f = float(val)
-        return int(f) if math.isfinite(f) else default
+        if not math.isfinite(f) or abs(f) > _I64_SAFE_BOUND:
+            return default
+        return int(f)
     except (TypeError, ValueError):
         return default
 
@@ -172,30 +379,39 @@ def load_cs2cd_match_json_and_parquet(
 
     Requires optional `pandas` + `pyarrow` (`pip install -e ".[data]"`).
     """
-    meta = json.loads(Path(json_path).read_text(encoding="utf-8"))
-    info = meta.get("CSstats_info", [{}])
-    map_name = str(info[0].get("map", "unknown")) if info else "unknown"
-    cheater_ids = {
-        _norm_sid(c["steamid"])
-        for c in meta.get("cheaters", [])
-        if isinstance(c, dict) and c.get("steamid") is not None
-    }
+    safe_step_hz = max(1, int(step_hz))
+    safe_tick_rate = max(1, int(tick_rate))
+    raw_meta = json.loads(Path(json_path).read_text(encoding="utf-8"))
+    meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+    map_name = _extract_cs2cd_map_name(meta)
+    cheater_ids = _extract_cs2cd_cheater_ids(meta)
 
     df = _read_parquet_projected(parquet_path, _CS2CD_REQUIRED_COLS)
-    if len(df) == 0 or "steamid" not in df.columns or "tick" not in df.columns:
+    if (
+        len(df) == 0
+        or "steamid" not in df.columns
+        or "tick" not in df.columns
+        or "total_rounds_played" not in df.columns
+    ):
         return []
-    stride = max(1, tick_rate // step_hz)
+    stride = max(1, safe_tick_rate // safe_step_hz)
 
-    raw_sids = [_norm_sid(s) for s in df["steamid"].dropna().unique()]
-    steamids = sorted({s for s in raw_sids if s and s.lower() != "nan"})[:10]
+    df_norm_sids = [_norm_sid(s) for s in df["steamid"].tolist()]
+    steamids = _select_top_players(
+        df_norm_sids,
+        _col_i64(df, "team_num", 0),
+        _col_bool(df, "is_alive", default=False),
+        priority_ids=cheater_ids,
+        max_players=10,
+    )
     if len(steamids) < 2:
         return []
     sid_to_idx = {s: i for i, s in enumerate(steamids)}
-    cheater_slots = tuple(sid_to_idx[s] for s in cheater_ids if s in sid_to_idx)
+    cheater_slots = tuple(sorted(sid_to_idx[s] for s in cheater_ids if s in sid_to_idx))
 
     # Extract explicit footstep, smoke (entityid-reuse safe!), and HE blast intervals from JSON
     foot_set: set[tuple[int, int]] = set()
-    for ev in meta.get("player_footstep", []):
+    for ev in _json_list(meta, "player_footstep"):
         if not isinstance(ev, dict):
             continue
         sid = _norm_sid(ev.get("user_steamid", ""))
@@ -204,7 +420,7 @@ def load_cs2cd_match_json_and_parquet(
             foot_set.add((tk // stride, sid_to_idx[sid]))
 
     exp_by_eid: dict[int, list[int]] = {}
-    for ev in meta.get("smokegrenade_expired", []):
+    for ev in _json_list(meta, "smokegrenade_expired"):
         if not isinstance(ev, dict):
             continue
         eid = _safe_int(ev.get("entityid"), -1)
@@ -215,14 +431,14 @@ def load_cs2cd_match_json_and_parquet(
         lst.sort()
 
     smokes: list[tuple[int, int, NDArray[np.float32]]] = []
-    for det in meta.get("smokegrenade_detonate", []):
+    for det in _json_list(meta, "smokegrenade_detonate"):
         if not isinstance(det, dict):
             continue
         t0 = _safe_int(det.get("tick"), -1)
         if t0 < 0:
             continue
         eid = _safe_int(det.get("entityid"), -1)
-        t1 = _match_smoke_expiry(eid, t0, exp_by_eid, tick_rate)
+        t1 = _match_smoke_expiry(eid, t0, exp_by_eid, safe_tick_rate)
         pos_s = np.array(
             [_safe_float(det.get("x")), _safe_float(det.get("y")), _safe_float(det.get("z"))],
             dtype=np.float32,
@@ -230,8 +446,8 @@ def load_cs2cd_match_json_and_parquet(
         smokes.append((t0, t1, pos_s))
 
     he_blasts: list[tuple[int, int, NDArray[np.float32]]] = []
-    he_dur = int(2.5 * tick_rate)
-    for det in meta.get("hegrenade_detonate", []):
+    he_dur = int(2.5 * safe_tick_rate)
+    for det in _json_list(meta, "hegrenade_detonate"):
         if not isinstance(det, dict):
             continue
         t0 = _safe_int(det.get("tick"), -1)
@@ -243,19 +459,22 @@ def load_cs2cd_match_json_and_parquet(
         )
         he_blasts.append((t0, t0 + he_dur, pos_h))
 
+    round_vals = _col_i64(df, "total_rounds_played", -1)
+    unique_rounds = np.sort(np.unique(round_vals[round_vals >= 0]))
     rounds_out: list[CanonicalRound] = []
-    if "total_rounds_played" not in df.columns:
-        return rounds_out
 
-    for r_idx, r_df in df.groupby("total_rounds_played", sort=True):
-        if r_idx is None or (isinstance(r_idx, float) and not math.isfinite(r_idx)):
-            continue
+    for r_idx_np in unique_rounds.tolist():
+        r_idx = int(r_idx_np)
+        r_mask = round_vals == r_idx
+        r_df = df.iloc[np.flatnonzero(r_mask)]
         ticks_raw = _col_i64(r_df, "tick", -1)
         valid_ticks = np.unique(ticks_raw[ticks_raw >= 0])
         all_ticks = np.sort(valid_ticks)[::stride]
         if len(all_ticks) < 16:
             continue
-        sub = r_df[r_df["tick"].isin(all_ticks)]
+        in_sampled = np.isin(ticks_raw, all_ticks)
+        sub = r_df.iloc[np.flatnonzero(in_sampled)]
+        ticks_sub = ticks_raw[in_sampled]
         t_len = len(all_ticks)
 
         pos = np.zeros((t_len, 10, 3), dtype=np.float32)
@@ -274,15 +493,25 @@ def load_cs2cd_match_json_and_parquet(
         silenced = np.zeros((t_len, 10), dtype=np.bool_)
         team = np.full(10, 2, dtype=np.int8)
 
-        p_mapped = sub["steamid"].map(lambda x: sid_to_idx.get(_norm_sid(x), -1)).to_numpy(
-            dtype=np.int64
+        p_mapped = np.asarray(
+            [sid_to_idx.get(_norm_sid(x), -1) for x in sub["steamid"].tolist()],
+            dtype=np.int64,
         )
         valid = p_mapped >= 0
         if np.any(valid):
             sub_v = sub.iloc[np.flatnonzero(valid)]
             p_idx = p_mapped[valid]
-            ticks_v = _col_i64(sub_v, "tick", 0)
+            ticks_v = ticks_sub[valid]
             t_idx = np.clip(np.searchsorted(all_ticks, ticks_v), 0, t_len - 1)
+
+            keep = _dedup_tick_player_order(
+                sub_v, t_idx, p_idx, alive_col="is_alive", x_col="X", y_col="Y", z_col="Z"
+            )
+            if keep.shape[0] < t_idx.shape[0]:
+                sub_v = sub_v.iloc[keep]
+                p_idx = p_idx[keep]
+                ticks_v = ticks_v[keep]
+                t_idx = t_idx[keep]
 
             pos[t_idx, p_idx, 0] = _col_f32(sub_v, "X")
             pos[t_idx, p_idx, 1] = _col_f32(sub_v, "Y")
@@ -293,21 +522,42 @@ def load_cs2cd_match_json_and_parquet(
             yaw[t_idx, p_idx] = _col_f32(sub_v, "yaw")
             pitch[t_idx, p_idx] = _col_f32(sub_v, "pitch")
             alive[t_idx, p_idx] = _col_bool(sub_v, "is_alive")
-            flash[t_idx, p_idx] = _col_f32(sub_v, "flash_duration")
+            flash[t_idx, p_idx] = np.maximum(_col_f32(sub_v, "flash_duration"), 0.0)
             walking[t_idx, p_idx] = _col_bool(sub_v, "is_walking")
             firing[t_idx, p_idx] = _col_bool(sub_v, "FIRE")
             duck[t_idx, p_idx] = np.clip(_col_f32(sub_v, "duck_amount"), 0.0, 1.0)
             reloading[t_idx, p_idx] = _col_bool(sub_v, "is_in_reload")
             scoped[t_idx, p_idx] = _col_bool(sub_v, "is_scoped")
 
-            if "item_def_idx" in sub_v.columns:
+            has_id = "item_def_idx" in sub_v.columns
+            has_name = "active_weapon_name" in sub_v.columns
+            if has_id:
                 wids = _col_i64(sub_v, "item_def_idx", 0)
-                w_class[t_idx, p_idx] = np.array(
+                w_cls_arr = np.array(
                     [classify_weapon_id(int(w)) for w in wids], dtype=np.int8
                 )
-                silenced[t_idx, p_idx] = np.isin(wids, list(SILENCED_WEAPON_IDS))
-            elif "active_weapon_name" in sub_v.columns:
-                names = sub_v["active_weapon_name"].fillna("").astype(str).tolist()
+                sil_arr = np.isin(wids, list(SILENCED_WEAPON_IDS))
+                if has_name and np.any(wids <= 0):
+                    names = [
+                        "" if v is None else str(v)
+                        for v in sub_v["active_weapon_name"].astype("object").where(
+                            sub_v["active_weapon_name"].notna(), ""
+                        ).tolist()
+                    ]
+                    for idx_row in np.flatnonzero(wids <= 0).tolist():
+                        if names[idx_row]:
+                            wc_nm, sil_nm = classify_weapon_name(names[idx_row])
+                            w_cls_arr[idx_row] = wc_nm
+                            sil_arr[idx_row] = sil_nm
+                w_class[t_idx, p_idx] = w_cls_arr
+                silenced[t_idx, p_idx] = sil_arr
+            elif has_name:
+                names = [
+                    "" if v is None else str(v)
+                    for v in sub_v["active_weapon_name"].astype("object").where(
+                        sub_v["active_weapon_name"].notna(), ""
+                    ).tolist()
+                ]
                 parsed = [classify_weapon_name(nm) for nm in names]
                 w_class[t_idx, p_idx] = np.array([p[0] for p in parsed], dtype=np.int8)
                 silenced[t_idx, p_idx] = np.array([p[1] for p in parsed], dtype=np.bool_)
@@ -323,6 +573,10 @@ def load_cs2cd_match_json_and_parquet(
                 for b_val, ti, pi in zip(bins, t_idx.tolist(), p_idx.tolist(), strict=False):
                     if (b_val, pi) in foot_set:
                         footstep[ti, pi] = True
+
+        grounded_arr = np.asarray(np.abs(vel[..., 2]) < 25.0, dtype=np.bool_)
+        if not foot_set:
+            footstep = infer_deterministic_footsteps(vel, alive, walking, grounded=grounded_arr)
 
         smoke_list: list[NDArray[np.float32]] = []
         he_list: list[NDArray[np.float32]] = []
@@ -340,9 +594,9 @@ def load_cs2cd_match_json_and_parquet(
             CanonicalRound(
                 source_dataset="cs2cd",
                 match_id=Path(parquet_path).stem,
-                round_idx=int(r_idx),
+                round_idx=r_idx,
                 map_name=map_name,
-                step_hz=step_hz,
+                step_hz=safe_step_hz,
                 ticks=all_ticks.astype(np.int64),
                 positions=pos,
                 velocities=vel,
@@ -357,7 +611,7 @@ def load_cs2cd_match_json_and_parquet(
                 smoke_centers=smoke_list,
                 cheater_slots=cheater_slots,
                 duck_amount=duck,
-                grounded=(np.abs(vel[..., 2]) < 25.0),
+                grounded=grounded_arr,
                 is_reloading=reloading,
                 is_scoped=scoped,
                 weapon_class=w_class,
@@ -381,79 +635,134 @@ def load_counterstrike1k_match_parquets(
     """Parse one clean Tier-1 HLTV pro match from ArnieRamesh/CounterStrike-Dataset Parquets."""
     import pandas as pd  # type: ignore[import-untyped]
 
+    safe_step_hz = max(1, int(step_hz))
+    safe_tick_rate = max(1, int(tick_rate))
     states = _read_parquet_projected(states_parquet, _CS1K_STATE_COLS)
     actions = _read_parquet_projected(actions_parquet, _CS1K_ACTION_COLS)
     events = pd.read_parquet(events_parquet)
-    if len(states) == 0:
+    if len(states) == 0 or not {"tick", "player_id", "round_idx"}.issubset(states.columns):
         return []
-    stride = max(1, tick_rate // step_hz)
+    stride = max(1, safe_tick_rate // safe_step_hz)
 
-    # Match smoke expiries per (round_idx, entity_id) to handle entity_id reuse cleanly
-    exp_by_reid: dict[tuple[int, int], list[int]] = {}
-    exp_df = events[events["event"] == "smokegrenade_expired"]
-    for r in exp_df.itertuples(index=False):
-        eid = _safe_int(getattr(r, "entity_id", -1), -1)
-        rid = _safe_int(getattr(r, "round_idx", -1), -1)
-        tk = _safe_int(getattr(r, "tick", -1), -1)
-        if eid >= 0 and rid >= 0 and tk >= 0:
-            exp_by_reid.setdefault((rid, eid), []).append(tk)
-    for lst in exp_by_reid.values():
-        lst.sort()
-
+    # Match smoke expiries per (round_idx, entity_id) safely even if optional columns are missing
     smokes: list[tuple[int, int, int, NDArray[np.float32]]] = []
-    det_df = events[events["event"] == "smokegrenade_detonate"]
-    for r in det_df.itertuples(index=False):
-        rid = _safe_int(getattr(r, "round_idx", -1), -1)
-        eid = _safe_int(getattr(r, "entity_id", -1), -1)
-        t0 = _safe_int(getattr(r, "tick", -1), -1)
-        if rid < 0 or t0 < 0:
-            continue
-        cands = exp_by_reid.get((rid, eid), [])
-        t1 = next((t for t in cands if t0 < t <= t0 + 22 * tick_rate), t0 + 18 * tick_rate)
-        s_xyz = np.array(
-            [
-                _safe_float(getattr(r, "event_x", 0.0)),
-                _safe_float(getattr(r, "event_y", 0.0)),
-                _safe_float(getattr(r, "event_z", 0.0)),
-            ],
-            dtype=np.float32,
-        )
-        smokes.append((rid, t0, t1, s_xyz))
-
     he_blasts: list[tuple[int, int, int, NDArray[np.float32]]] = []
-    he_dur = int(2.5 * tick_rate)
-    he_df = events[events["event"] == "hegrenade_detonate"]
-    for r in he_df.itertuples(index=False):
-        rid = _safe_int(getattr(r, "round_idx", -1), -1)
-        t0 = _safe_int(getattr(r, "tick", -1), -1)
-        if rid < 0 or t0 < 0:
-            continue
-        h_xyz = np.array(
-            [
-                _safe_float(getattr(r, "event_x", 0.0)),
-                _safe_float(getattr(r, "event_y", 0.0)),
-                _safe_float(getattr(r, "event_z", 0.0)),
-            ],
-            dtype=np.float32,
+    if len(events) > 0 and "event" in events.columns:
+        ev_names = events["event"].astype("object").where(events["event"].notna(), "").astype(str)
+        exp_by_reid: dict[tuple[int, int], list[int]] = {}
+        exp_df = events.iloc[np.flatnonzero((ev_names == "smokegrenade_expired").to_numpy())]
+        for r in exp_df.itertuples(index=False):
+            eid = _safe_int(getattr(r, "entity_id", -1), -1)
+            rid = _safe_int(getattr(r, "round_idx", -1), -1)
+            tk = _safe_int(getattr(r, "tick", -1), -1)
+            if eid >= 0 and rid >= 0 and tk >= 0:
+                exp_by_reid.setdefault((rid, eid), []).append(tk)
+        for lst in exp_by_reid.values():
+            lst.sort()
+
+        det_df = events.iloc[np.flatnonzero((ev_names == "smokegrenade_detonate").to_numpy())]
+        for r in det_df.itertuples(index=False):
+            rid = _safe_int(getattr(r, "round_idx", -1), -1)
+            eid = _safe_int(getattr(r, "entity_id", -1), -1)
+            t0 = _safe_int(getattr(r, "tick", -1), -1)
+            if rid < 0 or t0 < 0:
+                continue
+            cands = exp_by_reid.get((rid, eid), [])
+            t1 = next(
+                (t for t in cands if t0 < t <= t0 + 22 * safe_tick_rate),
+                t0 + 18 * safe_tick_rate,
+            )
+            s_xyz = np.array(
+                [
+                    _safe_float(getattr(r, "event_x", 0.0)),
+                    _safe_float(getattr(r, "event_y", 0.0)),
+                    _safe_float(getattr(r, "event_z", 0.0)),
+                ],
+                dtype=np.float32,
+            )
+            smokes.append((rid, t0, t1, s_xyz))
+
+        he_dur = int(2.5 * safe_tick_rate)
+        he_df = events.iloc[np.flatnonzero((ev_names == "hegrenade_detonate").to_numpy())]
+        for r in he_df.itertuples(index=False):
+            rid = _safe_int(getattr(r, "round_idx", -1), -1)
+            t0 = _safe_int(getattr(r, "tick", -1), -1)
+            if rid < 0 or t0 < 0:
+                continue
+            h_xyz = np.array(
+                [
+                    _safe_float(getattr(r, "event_x", 0.0)),
+                    _safe_float(getattr(r, "event_y", 0.0)),
+                    _safe_float(getattr(r, "event_z", 0.0)),
+                ],
+                dtype=np.float32,
+            )
+            he_blasts.append((rid, t0, t0 + he_dur, h_xyz))
+
+    # Safe dtype-normalized, deduplicated left-merge of actions onto states
+    action_flag_cols = [c for c in ("walk", "fire") if c in actions.columns]
+    merged = states.copy()
+    merged["_ea_tick"] = _col_i64(merged, "tick", -1)
+    merged["_ea_pid"] = [_norm_sid(v) for v in merged["player_id"].tolist()]
+    if (
+        len(actions) > 0
+        and {"tick", "player_id"}.issubset(actions.columns)
+        and action_flag_cols
+    ):
+        act_clean = pd.DataFrame(
+            {
+                "_ea_tick": _col_i64(actions, "tick", -1),
+                "_ea_pid": [_norm_sid(v) for v in actions["player_id"].tolist()],
+            }
         )
-        he_blasts.append((rid, t0, t0 + he_dur, h_xyz))
+        for c in action_flag_cols:
+            act_clean[c] = _col_bool(actions, c, default=False)
+        act_clean = act_clean[
+            (act_clean["_ea_tick"] >= 0) & (act_clean["_ea_pid"] != "")
+        ]
+        if len(act_clean) > 0:
+            # Aggregate duplicate (tick, player_id) action rows via logical OR
+            act_dedup = act_clean.groupby(["_ea_tick", "_ea_pid"], as_index=False)[
+                action_flag_cols
+            ].any()
+            drop_overlap = [c for c in action_flag_cols if c in merged.columns]
+            if drop_overlap:
+                merged = merged.drop(columns=drop_overlap)
+            merged = merged.merge(act_dedup, on=["_ea_tick", "_ea_pid"], how="left")
 
-    act_cols = [c for c in ("tick", "player_id", "walk", "fire") if c in actions.columns]
-    merged = (
-        states.merge(actions[act_cols], on=["tick", "player_id"], how="left")
-        if {"tick", "player_id"}.issubset(act_cols)
-        else states
+    # Select up to 10 active players; preserve natural 0..9 slot mapping whenever IDs are 0..9
+    all_pids = merged["_ea_pid"].tolist()
+    selected_pids = _select_top_players(
+        all_pids,
+        _col_i64(merged, "team_num", 0),
+        _col_bool(merged, "player_alive", default=False),
+        max_players=10,
     )
+    if not selected_pids:
+        return []
+    parsed_int_pids = [_safe_int(s, -1) for s in selected_pids]
+    all_natural_slots = all(0 <= p < 10 for p in parsed_int_pids) and (
+        len(set(parsed_int_pids)) == len(selected_pids)
+    )
+    if all_natural_slots:
+        pid_to_slot = {s: p for s, p in zip(selected_pids, parsed_int_pids, strict=True)}
+    else:
+        pid_to_slot = {s: i for i, s in enumerate(selected_pids)}
 
+    round_vals = _col_i64(merged, "round_idx", -1)
+    unique_rounds = np.sort(np.unique(round_vals[round_vals >= 0]))
     rounds_out: list[CanonicalRound] = []
-    for r_idx, r_df in merged.groupby("round_idx", sort=True):
-        if r_idx is None or (isinstance(r_idx, float) and not math.isfinite(r_idx)):
-            continue
-        ticks_raw = _col_i64(r_df, "tick", -1)
+
+    for r_idx_np in unique_rounds.tolist():
+        r_idx = int(r_idx_np)
+        r_df = merged.iloc[np.flatnonzero(round_vals == r_idx)]
+        ticks_raw = r_df["_ea_tick"].to_numpy(dtype=np.int64)
         all_ticks = np.sort(np.unique(ticks_raw[ticks_raw >= 0]))[::stride]
         if len(all_ticks) < 16:
             continue
-        sub = r_df[r_df["tick"].isin(all_ticks)]
+        in_sampled = np.isin(ticks_raw, all_ticks)
+        sub = r_df.iloc[np.flatnonzero(in_sampled)]
+        ticks_sub = ticks_raw[in_sampled]
         t_len = len(all_ticks)
 
         pos = np.zeros((t_len, 10, 3), dtype=np.float32)
@@ -473,12 +782,30 @@ def load_counterstrike1k_match_parquets(
         has_bomb = np.zeros((t_len, 10), dtype=np.bool_)
         team = np.full(10, 2, dtype=np.int8)
 
-        p_all = _col_i64(sub, "player_id", -1)
+        p_all = np.asarray(
+            [pid_to_slot.get(pid, -1) for pid in sub["_ea_pid"].tolist()],
+            dtype=np.int64,
+        )
         valid = (p_all >= 0) & (p_all < 10)
         if np.any(valid):
             sub_v = sub.iloc[np.flatnonzero(valid)]
             p_idx = p_all[valid]
-            t_idx = np.clip(np.searchsorted(all_ticks, _col_i64(sub_v, "tick", 0)), 0, t_len - 1)
+            ticks_v = ticks_sub[valid]
+            t_idx = np.clip(np.searchsorted(all_ticks, ticks_v), 0, t_len - 1)
+
+            keep = _dedup_tick_player_order(
+                sub_v,
+                t_idx,
+                p_idx,
+                alive_col="player_alive",
+                x_col="pos_x",
+                y_col="pos_y",
+                z_col="pos_z",
+            )
+            if keep.shape[0] < t_idx.shape[0]:
+                sub_v = sub_v.iloc[keep]
+                p_idx = p_idx[keep]
+                t_idx = t_idx[keep]
 
             pos[t_idx, p_idx, 0] = _col_f32(sub_v, "pos_x")
             pos[t_idx, p_idx, 1] = _col_f32(sub_v, "pos_y")
@@ -489,7 +816,7 @@ def load_counterstrike1k_match_parquets(
             yaw[t_idx, p_idx] = _col_f32(sub_v, "yaw")
             pitch[t_idx, p_idx] = _col_f32(sub_v, "pitch")
             alive[t_idx, p_idx] = _col_bool(sub_v, "player_alive")
-            flash[t_idx, p_idx] = _col_f32(sub_v, "flash_duration")
+            flash[t_idx, p_idx] = np.maximum(_col_f32(sub_v, "flash_duration"), 0.0)
             walking[t_idx, p_idx] = _col_bool(sub_v, "walk")
             firing[t_idx, p_idx] = _col_bool(sub_v, "fire")
             grounded[t_idx, p_idx] = _col_bool(sub_v, "grounded", default=True)
@@ -509,8 +836,8 @@ def load_counterstrike1k_match_parquets(
                 team[p_idx[valid_team]] = t_nums[valid_team].astype(np.int8)
 
         footstep = infer_deterministic_footsteps(vel, alive, walking, grounded=grounded)
-        r_smokes = [(t0, t1, s_pos) for r_id, t0, t1, s_pos in smokes if r_id == int(r_idx)]
-        r_hes = [(t0, t1, h_pos) for r_id, t0, t1, h_pos in he_blasts if r_id == int(r_idx)]
+        r_smokes = [(t0, t1, s_pos) for r_id, t0, t1, s_pos in smokes if r_id == r_idx]
+        r_hes = [(t0, t1, h_pos) for r_id, t0, t1, h_pos in he_blasts if r_id == r_idx]
         smoke_list: list[NDArray[np.float32]] = []
         he_list: list[NDArray[np.float32]] = []
         for tk in all_ticks:
@@ -527,9 +854,9 @@ def load_counterstrike1k_match_parquets(
             CanonicalRound(
                 source_dataset="counterstrike_1k",
                 match_id=match_id,
-                round_idx=int(r_idx),
+                round_idx=r_idx,
                 map_name=map_name,
-                step_hz=step_hz,
+                step_hz=safe_step_hz,
                 ticks=all_ticks.astype(np.int64),
                 positions=pos,
                 velocities=vel,
@@ -575,7 +902,11 @@ def simulate_round_on_navgraph(
     """Simulate a realistic occluded round on `graph`: clean (esp=0) vs closet ESP (esp>0)."""
     rng = np.random.default_rng(seed)
     v = graph.num_nodes
+    if v == 0:
+        raise ValueError("Cannot simulate round on an empty NavGraph (0 nodes).")
     left_nodes = np.where(graph.coords[:, 0] < -200.0)[0]
+    if left_nodes.size == 0:
+        left_nodes = np.arange(v)
     p0_node = int(rng.choice(left_nodes))
 
     from e_audit.models.schrodinger_bridge import NavMeshSchrodingerBridge
@@ -653,13 +984,18 @@ def simulate_lookaway_dma_radar_round(
     p_nodes = graph.nearest_nodes(rnd.positions[:, 0, :])
     e_nodes = info["enemy_nodes"]
     right_nodes = np.where(info["right_mask"])[0]
-    med_ttc = float(np.median(apsp_dist[int(p_nodes[0]), right_nodes])) / 240.0
+    if right_nodes.size > 0:
+        d_cand = apsp_dist[int(p_nodes[0]), right_nodes]
+        fin_d = d_cand[np.isfinite(d_cand)]
+        med_ttc = float(np.median(fin_d)) / 240.0 if fin_d.size > 0 else 5.0
+    else:
+        med_ttc = 5.0
 
     w_class = np.full((steps, 10), WEAPON_CLASS_PRIMARY, dtype=np.int8)
     reloading = np.zeros((steps, 10), dtype=np.bool_)
     for t in range(steps):
         d_geo = float(apsp_dist[int(p_nodes[t]), int(e_nodes[t])])
-        ttc = d_geo / 240.0
+        ttc = d_geo / 240.0 if math.isfinite(d_geo) else float("inf")
         if is_dma_cheater:
             if ttc > med_ttc:
                 w_class[t, 0] = WEAPON_CLASS_GRENADE if (t % 2 == 0) else WEAPON_CLASS_KNIFE

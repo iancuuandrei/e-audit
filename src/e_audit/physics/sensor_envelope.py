@@ -37,6 +37,22 @@ class PhysicalSensorEnvelope:
     masking_penalty_per_shot: float = 220.0
     flash_deafen_scale: float = 0.65
 
+    def _sanitize_xyz_rows(self, arr: NDArray[np.float32] | None) -> NDArray[np.float32]:
+        """Coerce optional smoke/HE/sound array to contiguous finite (N, 3) float32."""
+        if arr is None:
+            return np.zeros((0, 3), dtype=np.float32)
+        a = np.asarray(arr, dtype=np.float32)
+        if a.size == 0:
+            return np.zeros((0, 3), dtype=np.float32)
+        if a.ndim == 1 and a.shape[0] == 3:
+            a = a.reshape(1, 3)
+        elif a.ndim != 2 or a.shape[1] != 3:
+            return np.zeros((0, 3), dtype=np.float32)
+        finite = np.all(np.isfinite(a), axis=-1)
+        if not np.any(finite):
+            return np.zeros((0, 3), dtype=np.float32)
+        return np.ascontiguousarray(a[finite], dtype=np.float32)
+
     def smoke_blocks_segment(
         self,
         p0: NDArray[np.float32],
@@ -52,20 +68,34 @@ class PhysicalSensorEnvelope:
         Returns:
             blocked: (V,) boolean mask True where segment crosses a smoke sphere.
         """
-        v = p1.shape[0]
-        if smoke_centers.shape[0] == 0:
+        p1_arr = np.asarray(p1, dtype=np.float32)
+        v = int(p1_arr.shape[0]) if p1_arr.ndim >= 1 else 0
+        if v == 0:
+            return np.zeros(0, dtype=np.bool_)
+        smoke_r = float(self.cfg.smoke_radius_units)
+        if not math.isfinite(smoke_r) or smoke_r <= 0.0:
+            return np.zeros(v, dtype=np.bool_)
+        p0_arr = np.asarray(p0, dtype=np.float32)
+        if p0_arr.shape[0] < 3 or not np.all(np.isfinite(p0_arr[:3])):
+            return np.zeros(v, dtype=np.bool_)
+        sc_clean = self._sanitize_xyz_rows(smoke_centers)
+        if sc_clean.shape[0] == 0:
             return np.zeros(v, dtype=np.bool_)
 
-        d = p1 - p0[None, :]  # (V, 3)
+        d = p1_arr - p0_arr[None, :3]  # (V, 3)
         seg_len_sq = np.maximum(np.sum(d * d, axis=-1), 1e-6)  # (V,)
-        r_sq = self.cfg.smoke_radius_units**2
+        r_sq = smoke_r * smoke_r
         blocked = np.zeros(v, dtype=np.bool_)
-        for sc in smoke_centers:
+        for sc in sc_clean:
             # Closest point parameter t in [0, 1] from sc to segment p0->p1
-            t = np.clip(np.sum((sc[None, :] - p0[None, :]) * d, axis=-1) / seg_len_sq, 0.0, 1.0)
-            closest = p0[None, :] + t[:, None] * d
+            t = np.clip(
+                np.sum((sc[None, :] - p0_arr[None, :3]) * d, axis=-1) / seg_len_sq,
+                0.0,
+                1.0,
+            )
+            closest = p0_arr[None, :3] + t[:, None] * d
             dist_sq = np.sum((closest - sc[None, :]) ** 2, axis=-1)
-            blocked |= dist_sq <= r_sq
+            blocked |= np.isfinite(dist_sq) & (dist_sq <= r_sq)
         return blocked
 
     def in_fov_cone(
@@ -77,13 +107,32 @@ class PhysicalSensorEnvelope:
         half_fov_deg: float = 53.13,
     ) -> NDArray[np.bool_]:
         """Fast horizontal camera frustum check matching CS2 default 106.26 deg horizontal FOV."""
+        nodes = np.asarray(node_coords, dtype=np.float32)
+        v = int(nodes.shape[0]) if nodes.ndim >= 1 else 0
+        if v == 0:
+            return np.zeros(0, dtype=np.bool_)
+        obs = np.asarray(observer_pos, dtype=np.float32)
+        if (
+            obs.shape[0] < 2
+            or not np.all(np.isfinite(obs[:2]))
+            or not math.isfinite(observer_yaw_deg)
+            or not math.isfinite(half_fov_deg)
+            or half_fov_deg <= 0.0
+        ):
+            return np.zeros(v, dtype=np.bool_)
+        dx = nodes[:, 0] - float(obs[0])
+        dy = nodes[:, 1] - float(obs[1])
+        dist = np.hypot(dx, dy)
+        finite_d = np.isfinite(dist)
+        if half_fov_deg >= 180.0:
+            return np.asarray(finite_d & (dist > 16.0), dtype=np.bool_)
         yaw_rad = math.radians(observer_yaw_deg)
         fwd_x, fwd_y = math.cos(yaw_rad), math.sin(yaw_rad)
-        dx = node_coords[:, 0] - float(observer_pos[0])
-        dy = node_coords[:, 1] - float(observer_pos[1])
-        dist = np.hypot(dx, dy)
         cos_ang = (dx * fwd_x + dy * fwd_y) / np.maximum(dist, 1e-6)
-        return np.asarray((dist > 16.0) & (cos_ang >= math.cos(math.radians(half_fov_deg))))
+        return np.asarray(
+            finite_d & (dist > 16.0) & (cos_ang >= math.cos(math.radians(half_fov_deg))),
+            dtype=np.bool_,
+        )
 
     def sound_half_range(self, sound_kind: str) -> float:
         """Return calibrated acoustic half-range in Hammer units for a sound category."""
@@ -105,13 +154,23 @@ class PhysicalSensorEnvelope:
         flash_duration: float = 0.0,
     ) -> NDArray[np.float64]:
         """Probability that a sound cue at `distances` is audibly localizable above masking."""
+        d_arr = np.asarray(distances, dtype=np.float64)
+        if d_arr.size == 0:
+            return np.zeros(d_arr.shape, dtype=np.float64)
+        d_clean = np.where(np.isfinite(d_arr), np.maximum(d_arr, 0.0), 1e9)
         base_range = self.sound_half_range(sound_kind)
+        comp = max(0, int(competing_gunshots))
+        fl = (
+            float(flash_duration)
+            if math.isfinite(flash_duration) and flash_duration > 0.0
+            else 0.0
+        )
 
-        eff_range = max(120.0, base_range - self.masking_penalty_per_shot * competing_gunshots)
-        if flash_duration > 0.25:
-            eff_range *= 1.0 - self.flash_deafen_scale * min(1.0, flash_duration / 2.0)
+        eff_range = max(120.0, base_range - self.masking_penalty_per_shot * comp)
+        if fl > 0.25:
+            eff_range *= 1.0 - self.flash_deafen_scale * min(1.0, fl / 2.0)
         # Smooth logistic rolloff calibrated to CS2 Steam Audio attenuation
-        z = (eff_range - distances.astype(np.float64)) / max(eff_range * 0.18, 40.0)
+        z = (eff_range - d_clean) / max(eff_range * 0.18, 40.0)
         return np.asarray(1.0 / (1.0 + np.exp(-np.clip(z, -20.0, 20.0))), dtype=np.float64)
 
     def team_feynman_kac_potential(
@@ -133,45 +192,73 @@ class PhysicalSensorEnvelope:
         Negative V_t(x) CONCENTRATES probability mass (audible footsteps/shots/reloads!).
         Smoked or flashed sightlines apply strictly ZERO killing penalty!
         """
-        v = node_coords.shape[0]
+        nodes = np.asarray(node_coords, dtype=np.float32)
+        v = int(nodes.shape[0]) if nodes.ndim >= 1 else 0
         potential = np.zeros(v, dtype=np.float64)
+        k_team = int(teammate_positions.shape[0]) if teammate_positions.ndim >= 1 else 0
+        if v == 0 or k_team == 0:
+            return potential
 
         # 1. Negative visual LoS evidence across the union of all alive, un-flashed teammates
         team_clear = np.zeros(v, dtype=np.bool_)
-        for k in range(teammate_positions.shape[0]):
-            if not bool(teammate_alive[k]) or float(teammate_flash[k]) > 0.5:
+        for k in range(k_team):
+            fl_k = float(teammate_flash[k])
+            if not bool(teammate_alive[k]) or (math.isfinite(fl_k) and fl_k > 0.5):
                 continue
             in_fov = self.in_fov_cone(
-                teammate_positions[k], float(teammate_yaws_deg[k]), node_coords
+                teammate_positions[k], float(teammate_yaws_deg[k]), nodes
             )
             not_smoked = ~self.smoke_blocks_segment(
-                teammate_positions[k], node_coords, smoke_centers
+                teammate_positions[k], nodes, smoke_centers
             )
             clear_k = in_fov & not_smoked
-            if los_clear_matrix is not None:
-                clear_k &= los_clear_matrix[k]
+            if los_clear_matrix is not None and k < los_clear_matrix.shape[0]:
+                clear_k &= np.asarray(los_clear_matrix[k], dtype=np.bool_)
             team_clear |= clear_k
 
-        potential[team_clear] += self.cfg.los_killing_potential
+        los_pot = (
+            float(self.cfg.los_killing_potential)
+            if math.isfinite(self.cfg.los_killing_potential)
+            else 0.0
+        )
+        potential[team_clear] += los_pot
 
         # 2. Acoustic positive-evidence attraction for any sound heard by >= 1 alive teammate
-        if audible_sound_positions is not None and audible_sound_positions.shape[0] > 0:
-            kinds = audible_sound_kinds or ["footstep"] * audible_sound_positions.shape[0]
-            sig2 = float(self.cfg.acoustic_sigma_units**2)
-            alive_pos = teammate_positions[teammate_alive]
-            for s_pos, kind in zip(audible_sound_positions, kinds, strict=False):
+        sigma = float(self.cfg.acoustic_sigma_units)
+        if (
+            math.isfinite(sigma)
+            and sigma > 0.0
+            and audible_sound_positions is not None
+            and audible_sound_positions.shape[0] > 0
+        ):
+            n_sounds = int(audible_sound_positions.shape[0])
+            kinds_in = audible_sound_kinds or []
+            kinds = [kinds_in[i] if i < len(kinds_in) else "footstep" for i in range(n_sounds)]
+            sig2 = sigma * sigma
+            alive_mask = np.asarray(teammate_alive, dtype=np.bool_)
+            alive_pos = np.asarray(teammate_positions[alive_mask], dtype=np.float32)
+            if alive_pos.shape[0] > 0:
+                alive_finite = np.all(np.isfinite(alive_pos), axis=-1)
+                alive_pos = alive_pos[alive_finite]
+            for s_pos_raw, kind in zip(audible_sound_positions, kinds, strict=False):
                 if alive_pos.shape[0] == 0:
+                    break
+                s_pos = np.asarray(s_pos_raw, dtype=np.float32)
+                if s_pos.shape[0] < 3 or not np.all(np.isfinite(s_pos[:3])):
                     continue
-                d_team = np.linalg.norm(alive_pos - s_pos[None, :], axis=-1).astype(np.float32)
+                d_team = np.linalg.norm(alive_pos - s_pos[None, :3], axis=-1).astype(np.float32)
                 p_heard = float(np.max(self.acoustic_audibility_prob(d_team, kind)))
                 if p_heard < 0.05:
                     continue
-                d2_nodes = np.sum((node_coords - s_pos[None, :]) ** 2, axis=-1)
+                d2_nodes = np.sum((nodes - s_pos[None, :3]) ** 2, axis=-1)
                 # Negative potential = positive log-likelihood peak around the audible emitter
                 log_lik = -0.5 * d2_nodes / sig2
-                potential -= p_heard * np.clip(log_lik + 3.0, 0.0, 4.0)
+                attract = np.where(np.isfinite(log_lik), np.clip(log_lik + 3.0, 0.0, 4.0), 0.0)
+                potential -= p_heard * attract
 
-        return potential
+        return np.asarray(
+            np.nan_to_num(potential, nan=0.0, posinf=0.0, neginf=0.0), dtype=np.float64
+        )
 
     def team_potentials_round(
         self,
@@ -199,15 +286,66 @@ class PhysicalSensorEnvelope:
         kernel whenever `pvs_any_bits`, `team_pitches_deg`, `team_duck`, or `he_centers_per_step`
         are supplied.
         """
-        steps = team_positions.shape[0]
+        steps = int(team_positions.shape[0]) if team_positions.ndim >= 1 else 0
+        v = int(node_coords.shape[0]) if node_coords.ndim >= 1 else 0
+        k_team = int(team_positions.shape[1]) if team_positions.ndim >= 2 else 0
+        if steps == 0 or v == 0 or k_team == 0:
+            return np.zeros((steps, v), dtype=np.float64)
+
+        pvs_bits_checked: NDArray[np.uint64] | None = None
+        if pvs_any_bits is not None:
+            pvs_arr = np.ascontiguousarray(pvs_any_bits, dtype=np.uint64)
+            min_words = (v + 63) // 64
+            if pvs_arr.ndim != 2 or pvs_arr.shape[0] != v or pvs_arr.shape[1] < min_words:
+                raise ValueError(
+                    f"pvs_any_bits shape {pvs_arr.shape} incompatible with V={v} "
+                    f"(expected ({v}, >={min_words}))."
+                )
+            pvs_bits_checked = pvs_arr
+
+        pvs_frac_checked: NDArray[np.uint8] | None = None
+        if pvs_frac_u8 is not None:
+            pf_arr = np.ascontiguousarray(pvs_frac_u8, dtype=np.uint8)
+            if pf_arr.shape != (v, v):
+                raise ValueError(f"pvs_frac_u8 shape {pf_arr.shape} does not match ({v}, {v}).")
+            pvs_frac_checked = pf_arr
+
+        smoke_r = float(self.cfg.smoke_radius_units)
+        smoke_active = math.isfinite(smoke_r) and smoke_r > 0.0
+        safe_smoke_r = smoke_r if smoke_active else 0.0
+
+        sigma = float(self.cfg.acoustic_sigma_units)
+        acoustic_active = math.isfinite(sigma) and sigma > 0.0
+        safe_sigma = sigma if acoustic_active else 1.0
+
+        safe_los_pot = (
+            float(self.cfg.los_killing_potential)
+            if math.isfinite(self.cfg.los_killing_potential)
+            else 0.0
+        )
+        safe_hfov = (
+            float(half_fov_deg) if math.isfinite(half_fov_deg) and half_fov_deg > 0.0 else 0.0
+        )
+        safe_vfov = (
+            float(half_vfov_deg) if math.isfinite(half_vfov_deg) and half_vfov_deg > 0.0 else 37.0
+        )
+
+        smokes_norm: list[NDArray[np.float32]] = []
+        smokes_src = smoke_centers_per_step if isinstance(smoke_centers_per_step, list) else []
+        for t in range(steps):
+            if smoke_active and t < len(smokes_src):
+                smokes_norm.append(self._sanitize_xyz_rows(smokes_src[t]))
+            else:
+                smokes_norm.append(np.zeros((0, 3), dtype=np.float32))
+
         if los_clear_matrix is None and use_native:
             smoke_offsets = np.zeros(steps + 1, dtype=np.int32)
             smoke_chunks: list[NDArray[np.float32]] = []
             for t in range(steps):
-                sc = smoke_centers_per_step[t]
+                sc = smokes_norm[t]
                 smoke_offsets[t + 1] = smoke_offsets[t] + sc.shape[0]
                 if sc.shape[0] > 0:
-                    smoke_chunks.append(np.ascontiguousarray(sc, dtype=np.float32))
+                    smoke_chunks.append(sc)
             smoke_xyz = (
                 np.concatenate(smoke_chunks, axis=0)
                 if smoke_chunks
@@ -217,15 +355,36 @@ class PhysicalSensorEnvelope:
             sound_offsets = np.zeros(steps + 1, dtype=np.int32)
             sound_chunks: list[NDArray[np.float32]] = []
             range_chunks: list[float] = []
-            if step_sounds is not None:
+            if acoustic_active and step_sounds is not None:
                 for t in range(steps):
-                    s_pos, s_kinds = step_sounds[t]
-                    sound_offsets[t + 1] = sound_offsets[t] + s_pos.shape[0]
-                    if s_pos.shape[0] > 0:
-                        sound_chunks.append(np.ascontiguousarray(s_pos, dtype=np.float32))
-                        range_chunks.extend(self.sound_half_range(k) for k in s_kinds)
-            else:
-                sound_offsets[:] = 0
+                    if t < len(step_sounds) and step_sounds[t] is not None:
+                        s_pos_raw, s_kinds_raw = step_sounds[t]
+                        s_pos_arr = np.asarray(s_pos_raw, dtype=np.float32)
+                        if s_pos_arr.ndim == 1 and s_pos_arr.shape[0] == 3:
+                            s_pos_arr = s_pos_arr.reshape(1, 3)
+                        if (
+                            s_pos_arr.ndim == 2
+                            and s_pos_arr.shape[1] == 3
+                            and s_pos_arr.shape[0] > 0
+                        ):
+                            fin = np.all(np.isfinite(s_pos_arr), axis=-1)
+                            valid_idx = np.flatnonzero(fin)
+                            if valid_idx.size > 0:
+                                s_clean = np.ascontiguousarray(
+                                    s_pos_arr[valid_idx], dtype=np.float32
+                                )
+                                s_kinds_list = s_kinds_raw or []
+                                sound_chunks.append(s_clean)
+                                for idx in valid_idx.tolist():
+                                    k_str = (
+                                        s_kinds_list[idx]
+                                        if idx < len(s_kinds_list)
+                                        else "footstep"
+                                    )
+                                    range_chunks.append(self.sound_half_range(k_str))
+                                sound_offsets[t + 1] = sound_offsets[t] + s_clean.shape[0]
+                                continue
+                    sound_offsets[t + 1] = sound_offsets[t]
 
             sound_xyz = (
                 np.concatenate(sound_chunks, axis=0)
@@ -239,26 +398,44 @@ class PhysicalSensorEnvelope:
             )
 
             use_pvs_kernel = (
-                pvs_any_bits is not None
+                pvs_bits_checked is not None
                 or team_pitches_deg is not None
                 or team_duck is not None
                 or he_centers_per_step is not None
             )
             if use_pvs_kernel:
-                k_team = team_positions.shape[1]
-                t_nodes = nearest_nodes_batch(team_positions, node_coords)
+                clean_nodes = np.nan_to_num(
+                    np.asarray(node_coords, dtype=np.float32), nan=0.0, posinf=1e6, neginf=-1e6
+                )
+                clean_tpos = np.nan_to_num(
+                    np.asarray(team_positions, dtype=np.float32), nan=0.0, posinf=1e6, neginf=-1e6
+                )
+                t_nodes = np.clip(nearest_nodes_batch(clean_tpos, clean_nodes), 0, v - 1).astype(
+                    np.int32
+                )
                 s_nodes = (
-                    nearest_nodes_batch(sound_xyz, node_coords)
+                    np.clip(nearest_nodes_batch(sound_xyz, clean_nodes), 0, v - 1).astype(np.int32)
                     if sound_xyz.shape[0] > 0
                     else np.zeros((0,), dtype=np.int32)
                 )
                 pitches = (
-                    team_pitches_deg
+                    np.nan_to_num(
+                        np.asarray(team_pitches_deg, dtype=np.float32),
+                        nan=0.0,
+                        posinf=0.0,
+                        neginf=0.0,
+                    )
                     if team_pitches_deg is not None
                     else np.zeros((steps, k_team), dtype=np.float32)
                 )
                 ducks = (
-                    team_duck
+                    np.clip(
+                        np.nan_to_num(
+                            np.asarray(team_duck, dtype=np.float32), nan=0.0, posinf=1.0, neginf=0.0
+                        ),
+                        0.0,
+                        1.0,
+                    )
                     if team_duck is not None
                     else np.zeros((steps, k_team), dtype=np.float32)
                 )
@@ -266,79 +443,113 @@ class PhysicalSensorEnvelope:
                 he_chunks: list[NDArray[np.float32]] = []
                 if he_centers_per_step is not None:
                     for t in range(steps):
-                        hc = he_centers_per_step[t]
+                        hc = (
+                            self._sanitize_xyz_rows(he_centers_per_step[t])
+                            if t < len(he_centers_per_step)
+                            else np.zeros((0, 3), dtype=np.float32)
+                        )
                         he_offsets[t + 1] = he_offsets[t] + hc.shape[0]
                         if hc.shape[0] > 0:
-                            he_chunks.append(np.ascontiguousarray(hc, dtype=np.float32))
+                            he_chunks.append(hc)
                 he_xyz = (
                     np.concatenate(he_chunks, axis=0)
                     if he_chunks
                     else np.zeros((0, 3), dtype=np.float32)
                 )
                 pvs_out = team_potentials_pvs_round_native(
-                    node_coords,
+                    clean_nodes,
                     t_nodes,
-                    team_positions,
-                    team_yaws_deg,
+                    clean_tpos,
+                    np.nan_to_num(np.asarray(team_yaws_deg, dtype=np.float32), nan=0.0),
                     pitches,
                     ducks,
                     team_alive,
-                    team_flash,
+                    np.nan_to_num(np.asarray(team_flash, dtype=np.float32), nan=0.0),
                     smoke_xyz,
                     smoke_offsets,
                     sound_xyz,
                     sound_ranges,
                     sound_offsets,
-                    pvs_any_bits=pvs_any_bits,
-                    pvs_frac_u8=pvs_frac_u8,
+                    pvs_any_bits=pvs_bits_checked,
+                    pvs_frac_u8=pvs_frac_checked,
                     he_xyz=he_xyz,
                     he_offsets=he_offsets,
                     sound_nodes=s_nodes,
-                    smoke_radius=self.cfg.smoke_radius_units,
-                    he_hole_radius=self.he_hole_radius_units,
-                    wall_audio_atten=self.wall_audio_atten,
-                    los_killing_potential=self.cfg.los_killing_potential,
-                    acoustic_sigma=self.cfg.acoustic_sigma_units,
-                    half_hfov_deg=half_fov_deg,
-                    half_vfov_deg=half_vfov_deg,
+                    smoke_radius=safe_smoke_r,
+                    he_hole_radius=max(0.0, float(self.he_hole_radius_units)),
+                    wall_audio_atten=max(1.0, float(self.wall_audio_atten)),
+                    los_killing_potential=safe_los_pot,
+                    acoustic_sigma=safe_sigma,
+                    half_hfov_deg=safe_hfov,
+                    half_vfov_deg=safe_vfov,
                     use_native=True,
                 )
                 if pvs_out is not None:
-                    return pvs_out
+                    return np.asarray(
+                        np.nan_to_num(pvs_out, nan=0.0, posinf=0.0, neginf=0.0), dtype=np.float64
+                    )
 
             native_out = team_potentials_round_native(
-                node_coords,
-                team_positions,
-                team_yaws_deg,
+                np.nan_to_num(np.asarray(node_coords, dtype=np.float32), nan=0.0),
+                np.nan_to_num(np.asarray(team_positions, dtype=np.float32), nan=0.0),
+                np.nan_to_num(np.asarray(team_yaws_deg, dtype=np.float32), nan=0.0),
                 team_alive,
-                team_flash,
+                np.nan_to_num(np.asarray(team_flash, dtype=np.float32), nan=0.0),
                 smoke_xyz,
                 smoke_offsets,
                 sound_xyz,
                 sound_ranges,
                 sound_offsets,
-                smoke_radius=self.cfg.smoke_radius_units,
-                los_killing_potential=self.cfg.los_killing_potential,
-                acoustic_sigma=self.cfg.acoustic_sigma_units,
-                half_fov_deg=half_fov_deg,
+                smoke_radius=safe_smoke_r,
+                los_killing_potential=safe_los_pot,
+                acoustic_sigma=safe_sigma,
+                half_fov_deg=safe_hfov,
                 use_native=True,
             )
             if native_out is not None:
-                return native_out
+                return np.asarray(
+                    np.nan_to_num(native_out, nan=0.0, posinf=0.0, neginf=0.0), dtype=np.float64
+                )
 
-        v = node_coords.shape[0]
+        # Pure-NumPy fallback (honors pvs_any_bits even for V not a multiple of 64!)
         pot = np.zeros((steps, v), dtype=np.float64)
+        t_nodes_fb: NDArray[np.int32] | None = None
+        if pvs_bits_checked is not None:
+            clean_nodes = np.nan_to_num(np.asarray(node_coords, dtype=np.float32), nan=0.0)
+            clean_tpos = np.nan_to_num(np.asarray(team_positions, dtype=np.float32), nan=0.0)
+            t_nodes_fb = np.clip(nearest_nodes_batch(clean_tpos, clean_nodes), 0, v - 1).astype(
+                np.int32
+            )
+            node_words = np.arange(v, dtype=np.int64) >> 6
+            node_shifts = (np.arange(v, dtype=np.int64) & 63).astype(np.uint64)
+
         for t in range(steps):
-            s_pos_t = step_sounds[t][0] if step_sounds is not None else None
-            s_kinds_t = step_sounds[t][1] if step_sounds is not None else None
+            s_pos_t = (
+                step_sounds[t][0]
+                if (step_sounds is not None and t < len(step_sounds) and step_sounds[t] is not None)
+                else None
+            )
+            s_kinds_t = (
+                step_sounds[t][1]
+                if (step_sounds is not None and t < len(step_sounds) and step_sounds[t] is not None)
+                else None
+            )
             los_t = los_clear_matrix[t] if los_clear_matrix is not None else None
+            if pvs_bits_checked is not None and t_nodes_fb is not None:
+                pvs_los = np.zeros((k_team, v), dtype=np.bool_)
+                for k in range(k_team):
+                    u = int(t_nodes_fb[t, k])
+                    bits_u = pvs_bits_checked[u, node_words]
+                    pvs_los[k] = ((bits_u >> node_shifts) & np.uint64(1)) != 0
+                los_t = pvs_los if los_t is None else (np.asarray(los_t, dtype=np.bool_) & pvs_los)
+
             pot[t] = self.team_feynman_kac_potential(
                 node_coords,
                 team_positions[t],
                 team_yaws_deg[t],
                 team_alive[t],
                 team_flash[t],
-                smoke_centers_per_step[t],
+                smokes_norm[t],
                 los_clear_matrix=los_t,
                 audible_sound_positions=s_pos_t,
                 audible_sound_kinds=s_kinds_t,

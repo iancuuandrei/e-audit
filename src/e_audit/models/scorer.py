@@ -49,36 +49,77 @@ def occluded_crosshair_alignment_score(
     Returns:
         scores: (K,) scalar alignment log-scores (higher = tighter occluded tracking / pre-aim).
     """
-    k_cand, steps, _ = enemy_trajs.shape
+    if not math.isfinite(sharpness_deg) or sharpness_deg <= 0.0:
+        raise ValueError(f"sharpness_deg must be finite and > 0, got {sharpness_deg}")
+
+    e_trajs = np.asarray(enemy_trajs)
+    if e_trajs.ndim != 3 or e_trajs.shape[2] != 3:
+        raise ValueError(f"Expected enemy_trajs shape (K, T, 3), got {e_trajs.shape}")
+    k_cand, steps, _ = e_trajs.shape
+
+    p_pos = np.asarray(player_pos)
+    p_yaw = np.asarray(player_yaw_deg)
+    p_pitch = np.asarray(player_pitch_deg)
     mask = np.asarray(occluded_mask, dtype=np.bool_)
-    if not np.any(mask):
+
+    if p_pos.shape != (steps, 3):
+        raise ValueError(f"Expected player_pos shape ({steps}, 3), got {p_pos.shape}")
+    if p_yaw.shape != (steps,) or p_pitch.shape != (steps,) or mask.shape != (steps,):
+        raise ValueError(
+            f"Expected yaw/pitch/mask shape ({steps},), got "
+            f"{p_yaw.shape}, {p_pitch.shape}, {mask.shape}"
+        )
+
+    if k_cand == 0:
+        return np.zeros(0, dtype=np.float64)
+    if steps == 0 or not np.any(mask):
         return np.zeros(k_cand, dtype=np.float64)
 
-    if use_native:
+    # Exclude ticks where player pose or view angles are NaN/Inf so they never poison scores.
+    p_valid = (
+        np.all(np.isfinite(p_pos), axis=-1)
+        & np.isfinite(p_yaw)
+        & np.isfinite(p_pitch)
+    )
+    eff_mask = mask & p_valid
+    if not np.any(eff_mask):
+        return np.zeros(k_cand, dtype=np.float64)
+
+    e_occ_raw = e_trajs[:, eff_mask, :]
+    e_all_finite = bool(np.all(np.isfinite(e_occ_raw)))
+
+    if use_native and e_all_finite:
         native_out = occluded_align_scores_native(
-            player_pos,
-            player_yaw_deg,
-            player_pitch_deg,
-            enemy_trajs,
-            mask,
+            np.asarray(p_pos, dtype=np.float32),
+            np.asarray(p_yaw, dtype=np.float32),
+            np.asarray(p_pitch, dtype=np.float32),
+            np.asarray(e_trajs, dtype=np.float32),
+            eff_mask,
             sharpness_deg=sharpness_deg,
         )
-        if native_out is not None:
+        if native_out is not None and np.all(np.isfinite(native_out)):
             return native_out
 
-    yaw = np.deg2rad(player_yaw_deg[mask])
-    pitch = np.deg2rad(player_pitch_deg[mask])
+    yaw = np.deg2rad(p_yaw[eff_mask].astype(np.float64))
+    pitch = np.deg2rad(p_pitch[eff_mask].astype(np.float64))
     # Source 2 forward unit vector
     fx = np.cos(pitch) * np.cos(yaw)
     fy = np.cos(pitch) * np.sin(yaw)
     fz = -np.sin(pitch)
     fwd = np.stack([fx, fy, fz], axis=-1)  # (T_occ, 3)
 
-    p_occ = player_pos[mask]               # (T_occ, 3)
-    e_occ = enemy_trajs[:, mask, :]        # (K, T_occ, 3)
-    rel = e_occ - p_occ[None, :, :]        # (K, T_occ, 3)
-    dist = np.maximum(np.linalg.norm(rel, axis=-1, keepdims=True), 1.0)
-    unit_rel = rel / dist
+    p_occ = p_pos[eff_mask].astype(np.float64)            # (T_occ, 3)
+    valid_e = np.all(np.isfinite(e_occ_raw), axis=-1)     # (K, T_occ)
+    e_occ = np.where(valid_e[:, :, None], e_occ_raw.astype(np.float64), 0.0)
+    rel = e_occ - p_occ[None, :, :]                       # (K, T_occ, 3)
+
+    # Overflow-safe Euclidean norm even for huge coordinates
+    max_comp = np.max(np.abs(rel), axis=-1, keepdims=True)
+    safe_scale = np.where(max_comp > 1e100, max_comp, 1.0)
+    scaled_rel = rel / safe_scale
+    dist_scaled = np.linalg.norm(scaled_rel, axis=-1, keepdims=True)
+    dist = np.maximum(dist_scaled * safe_scale, 1.0)
+    unit_rel = scaled_rel / np.maximum(dist_scaled, 1e-30)
 
     cos_ang = np.clip(np.sum(unit_rel * fwd[None, :, :], axis=-1), -1.0, 1.0)  # (K, T_occ)
     ang_deg = np.rad2deg(np.arccos(cos_ang))  # [0, 180]
@@ -87,7 +128,8 @@ def occluded_crosshair_alignment_score(
     align = np.exp(-0.5 * (ang_deg / sharpness_deg) ** 2)
     # Weight closer threats slightly more strongly (closer wallhacks are tactically decisive)
     dist_w = 1.0 / (1.0 + (dist.squeeze(-1) / 1500.0))
-    return np.asarray(np.sum(align * dist_w, axis=-1), dtype=np.float64)
+    contrib = np.where(valid_e, align * dist_w, 0.0)
+    return np.asarray(np.sum(contrib, axis=-1), dtype=np.float64)
 
 
 class NeuralOccludedActionScorer(nn.Module):
@@ -117,6 +159,9 @@ class NeuralOccludedActionScorer(nn.Module):
         self.norm = nn.LayerNorm(cfg.d_model)
         self.score_head = nn.Linear(cfg.d_model, 1)
 
+    def _zero_grad_anchor(self, device: torch.device) -> torch.Tensor:
+        return (self.score_head.weight.sum() * 0.0).to(device=device, dtype=torch.float32)
+
     def forward(
         self,
         player_feats: torch.Tensor,
@@ -128,14 +173,20 @@ class NeuralOccludedActionScorer(nn.Module):
         """Compute round-level log-score log g_theta(W_r, A_r, O_r) of shape (B,).
 
         Hardened against real-data edge cases:
-          - Sanitizes NaN/Inf inputs via `torch.nan_to_num`,
-          - Handles `T == 0` gracefully without crashing,
+          - Sanitizes NaN/Inf inputs and masks via `torch.nan_to_num`,
+          - Handles `B == 0`, `T == 0`, and all-zero `occluded_mask` with valid grad flow,
           - Caps attention window at `max_seq_len` (default 512 = 64s @ 8 Hz) to prevent OOM
-            on marathon overtime rounds.
+            on marathon overtime rounds,
+          - Performs masked temporal pooling in float32 for AMP (fp16/bf16) numerical stability.
         """
-        bsz, seq_len = player_feats.shape[0], player_feats.shape[1]
-        if seq_len == 0:
-            return torch.zeros(bsz, device=player_feats.device, dtype=player_feats.dtype)
+        if max_seq_len <= 0:
+            raise ValueError(f"max_seq_len must be >= 1, got {max_seq_len}")
+        bsz, seq_len = int(player_feats.shape[0]), int(player_feats.shape[1])
+        if bsz == 0 or seq_len == 0:
+            return (
+                torch.zeros(bsz, device=player_feats.device, dtype=torch.float32)
+                + self._zero_grad_anchor(player_feats.device)
+            )
         if seq_len > max_seq_len:
             player_feats = player_feats[:, -max_seq_len:, :]
             rel_enemy_feats = rel_enemy_feats[:, -max_seq_len:, :]
@@ -144,15 +195,23 @@ class NeuralOccludedActionScorer(nn.Module):
 
         x = torch.cat([player_feats, rel_enemy_feats], dim=-1)
         x = torch.nan_to_num(x, nan=0.0, posinf=1e4, neginf=-1e4)
+        autocast_on = torch.is_autocast_enabled(player_feats.device.type)
+        if not autocast_on and x.dtype != self.in_proj.weight.dtype:
+            x = x.to(dtype=self.in_proj.weight.dtype)
+
         h = self.in_proj(x)
         causal_mask = torch.triu(
             torch.ones(seq_len, seq_len, device=h.device, dtype=torch.bool), diagonal=1
         )
         h = self.norm(self.encoder(h, mask=causal_mask))
         step_scores = self.score_head(h).squeeze(-1)  # (B, T)
-        mask_f = occluded_mask.float()
+
+        step_f32 = torch.nan_to_num(step_scores.float(), nan=0.0, posinf=1e4, neginf=-1e4)
+        mask_f = torch.nan_to_num(
+            occluded_mask.float(), nan=0.0, posinf=1.0, neginf=0.0
+        ).clamp(0.0, 1.0)
         denom = torch.clamp(mask_f.sum(dim=-1), min=1.0)
-        pooled: torch.Tensor = (step_scores * mask_f).sum(dim=-1) / torch.sqrt(denom)
+        pooled: torch.Tensor = (step_f32 * mask_f).sum(dim=-1) / torch.sqrt(denom)
         return pooled
 
     def score_counterfactuals_chunked(
@@ -165,10 +224,27 @@ class NeuralOccludedActionScorer(nn.Module):
         max_seq_len: int = 512,
     ) -> torch.Tensor:
         """Memory-bounded VRAM-safe scoring of `(B, M, T, D_rel)` counterfactual worlds."""
-        bsz, m_cf, steps, d_rel = rel_cf_feats.shape
+        if rel_cf_feats.ndim != 4:
+            raise ValueError(
+                f"Expected rel_cf_feats shape (B, M, T, D_rel), got {tuple(rel_cf_feats.shape)}"
+            )
+        if max_seq_len <= 0:
+            raise ValueError(f"max_seq_len must be >= 1, got {max_seq_len}")
+        bsz, m_cf, steps, d_rel = (
+            int(rel_cf_feats.shape[0]),
+            int(rel_cf_feats.shape[1]),
+            int(rel_cf_feats.shape[2]),
+            int(rel_cf_feats.shape[3]),
+        )
+        if m_cf == 0 or bsz == 0 or steps == 0:
+            return (
+                torch.zeros((bsz, m_cf), device=rel_cf_feats.device, dtype=torch.float32)
+                + self._zero_grad_anchor(rel_cf_feats.device)
+            )
+        step_chunk = max(1, int(chunk_size))
         out_chunks: list[torch.Tensor] = []
-        for start in range(0, m_cf, max(1, chunk_size)):
-            end = min(m_cf, start + max(1, chunk_size))
+        for start in range(0, m_cf, step_chunk):
+            end = min(m_cf, start + step_chunk)
             cur_m = end - start
             p_exp = (
                 player_feats.unsqueeze(1)
@@ -190,12 +266,28 @@ def gro_ecrt_loss(
 ) -> torch.Tensor:
     """Growth-Rate Optimal (GRO) loss maximizing E[log E_r^{E-CRT}(M)] against closet cheaters.
 
-    Applies soft logit capping (`logit_cap * tanh(logits / logit_cap)`) to prevent unbounded
-    logit drift and gradient collapse over long runs while preserving exact ranking!
+    Applies soft logit capping (`logit_cap * tanh(logits / logit_cap)`) in float32 to prevent
+    unbounded logit drift, AMP overflow, and gradient collapse over long runs while preserving
+    exact ranking!
     """
-    m = counterfactual_log_scores.shape[-1]
-    logits = torch.cat([true_log_score.unsqueeze(-1), counterfactual_log_scores], dim=-1)
-    if logit_cap > 0.0:
-        logits = logit_cap * torch.tanh(logits / logit_cap)
+    if counterfactual_log_scores.ndim < 2:
+        raise ValueError(
+            "Expected counterfactual_log_scores to have shape (..., M), "
+            f"got {tuple(counterfactual_log_scores.shape)}"
+        )
+    if true_log_score.shape != counterfactual_log_scores.shape[:-1]:
+        raise ValueError(
+            f"Shape mismatch: true_log_score {tuple(true_log_score.shape)} vs "
+            f"counterfactual_log_scores {tuple(counterfactual_log_scores.shape)}"
+        )
+    m = int(counterfactual_log_scores.shape[-1])
+    true_s = torch.nan_to_num(true_log_score.float(), nan=0.0, posinf=1e4, neginf=-1e4)
+    cf_s = torch.nan_to_num(counterfactual_log_scores.float(), nan=0.0, posinf=1e4, neginf=-1e4)
+    logits = torch.cat([true_s.unsqueeze(-1), cf_s], dim=-1).reshape(-1, m + 1)
+    if logits.shape[0] == 0:
+        return logits.sum() * 0.0
+    if math.isfinite(logit_cap) and logit_cap > 0.0:
+        cap = float(logit_cap)
+        logits = cap * torch.tanh(logits / cap)
     targets = torch.zeros(logits.shape[0], device=logits.device, dtype=torch.long)
     return F.cross_entropy(logits, targets) - math.log(m + 1)

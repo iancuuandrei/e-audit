@@ -13,6 +13,9 @@ from pathlib import Path
 import numpy as np
 from numpy.typing import NDArray
 
+_K_NEG_INF = -1e30
+_K_MAX_FINITE = 1e300
+
 
 def _register_windows_dll_dirs() -> None:
     if platform.system() != "Windows" or not hasattr(os, "add_dll_directory"):
@@ -36,6 +39,57 @@ def _find_library() -> Path | None:
         if path.is_file():
             return path
     return None
+
+
+def _ptr_f64(arr: NDArray[np.float64] | None) -> ctypes._Pointer[ctypes.c_double]:
+    if arr is not None and arr.size > 0:
+        return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+    return ctypes.POINTER(ctypes.c_double)()
+
+
+def _ptr_f32(arr: NDArray[np.float32] | None) -> ctypes._Pointer[ctypes.c_float]:
+    if arr is not None and arr.size > 0:
+        return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+    return ctypes.POINTER(ctypes.c_float)()
+
+
+def _ptr_i32(arr: NDArray[np.int32] | None) -> ctypes._Pointer[ctypes.c_int32]:
+    if arr is not None and arr.size > 0:
+        return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+    return ctypes.POINTER(ctypes.c_int32)()
+
+
+def _ptr_u8(arr: NDArray[np.uint8] | None) -> ctypes._Pointer[ctypes.c_uint8]:
+    if arr is not None and arr.size > 0:
+        return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+    return ctypes.POINTER(ctypes.c_uint8)()
+
+
+def _ptr_u64(arr: NDArray[np.uint64] | None) -> ctypes._Pointer[ctypes.c_uint64]:
+    if arr is not None and arr.size > 0:
+        return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64))
+    return ctypes.POINTER(ctypes.c_uint64)()
+
+
+def _sanitize_offsets(offsets: NDArray[np.int32], max_len: int) -> NDArray[np.int32]:
+    """Clamp CSR/packed offsets into [0, max_len] only when out-of-bounds values exist."""
+    if offsets.size == 0:
+        return offsets
+    lo = int(np.min(offsets))
+    hi = int(np.max(offsets))
+    if lo < 0 or hi > max_len:
+        return np.ascontiguousarray(np.clip(offsets, 0, max_len), dtype=np.int32)
+    return offsets
+
+
+def _clamp_finite_signed(x: float, limit: float = _K_MAX_FINITE) -> float:
+    if math.isnan(x):
+        return 0.0
+    if x > limit:
+        return limit
+    if x < -limit:
+        return -limit
+    return x
 
 
 class _NativeBackend:
@@ -192,30 +246,31 @@ def cusum_batch(
     if arr.ndim != 2:
         raise ValueError(f"Expected 2D array (B, T), got shape {arr.shape}")
     b, t = arr.shape
-    max_out = np.empty(b, dtype=np.float64)
-    traj_out = np.empty((b, t), dtype=np.float64) if return_trajectory else None
+    max_out = np.zeros(b, dtype=np.float64)
+    traj_out = np.zeros((b, t), dtype=np.float64) if return_trajectory else None
+    if b == 0 or t == 0:
+        return max_out, traj_out
 
     if use_native and _BACKEND.available:
-        traj_ptr = (
-            traj_out.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-            if traj_out is not None
-            else ctypes.POINTER(ctypes.c_double)()
-        )
         _BACKEND.lib.e_audit_cusum_batch(
-            arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            _ptr_f64(arr),
             ctypes.c_int64(b),
             ctypes.c_int64(t),
             ctypes.c_double(drift),
-            max_out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            traj_ptr,
+            _ptr_f64(max_out),
+            _ptr_f64(traj_out),
         )
         return max_out, traj_out
 
+    safe_drift = _clamp_finite_signed(float(drift))
     for i in range(b):
         c = 0.0
         max_c = 0.0
         for step in range(t):
-            c = max(0.0, c + float(arr[i, step]) - drift)
+            x = _clamp_finite_signed(float(arr[i, step]))
+            diff = _clamp_finite_signed(x - safe_drift)
+            next_c = _clamp_finite_signed(c + diff)
+            c = next_c if next_c > 0.0 else 0.0
             if c > max_c:
                 max_c = c
             if traj_out is not None:
@@ -237,23 +292,41 @@ def eprocess_max_log_wealth(
     if arr.ndim != 2:
         raise ValueError(f"Expected 2D array (B, T), got shape {arr.shape}")
     b, t = arr.shape
-    out = np.empty(b, dtype=np.float64)
+    out = np.zeros(b, dtype=np.float64)
+    if b == 0 or t == 0:
+        return out
 
     if use_native and _BACKEND.available:
         _BACKEND.lib.e_audit_eprocess_batch(
-            arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            _ptr_f64(arr),
             ctypes.c_int64(b),
             ctypes.c_int64(t),
             ctypes.c_double(eta),
             ctypes.c_double(gamma),
             ctypes.c_double(psi),
-            out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            _ptr_f64(out),
         )
         return out
 
-    exponents = np.clip(gamma * arr - psi, -20.0, 20.0)
-    e_vals = np.maximum(1e-12, 1.0 + eta * (np.exp(exponents) - 1.0))
-    cum_log = np.cumsum(np.log(e_vals), axis=1)
+    safe_eta = _clamp_finite_signed(float(eta), 1e12)
+    safe_gamma = _clamp_finite_signed(float(gamma), 1e12)
+    safe_psi = _clamp_finite_signed(float(psi), 1e12)
+    with np.errstate(over="ignore", invalid="ignore"):
+        nan_mask = np.isnan(arr)
+        raw_exp = safe_gamma * arr - safe_psi
+        exponents = np.where(np.isnan(raw_exp), 0.0, np.clip(raw_exp, -20.0, 20.0))
+        raw_e = 1.0 + safe_eta * (np.exp(exponents) - 1.0)
+        e_vals = np.where(
+            nan_mask,
+            1.0,
+            np.where(
+                np.isfinite(raw_e),
+                np.clip(raw_e, 1e-12, _K_MAX_FINITE),
+                np.where(raw_e > 0.0, _K_MAX_FINITE, 1e-12),
+            ),
+        )
+        cum_log = np.cumsum(np.log(e_vals), axis=1)
+        cum_log = np.clip(cum_log, -_K_MAX_FINITE, _K_MAX_FINITE)
     return np.asarray(np.maximum(0.0, np.max(cum_log, axis=1)), dtype=np.float64)
 
 
@@ -267,40 +340,59 @@ def mixture_and_esr_batch(
     e = np.ascontiguousarray(round_evalues, dtype=np.float64)
     if e.ndim != 2:
         raise ValueError(f"Expected 2D array (B, R), got {e.shape}")
+    if len(toggle_grid) == 0:
+        raise ValueError("toggle_grid must be non-empty")
     b, r = e.shape
+    out_mix = np.zeros(b, dtype=np.float64)
+    out_esr = np.zeros(b, dtype=np.float64)
+    if b == 0 or r == 0:
+        return out_mix, out_esr
+
     rhos = np.ascontiguousarray(toggle_grid, dtype=np.float64)
     weights = np.array([1.0 / ((k + 1) ** 2) for k in range(len(toggle_grid))], dtype=np.float64)
     weights /= weights.sum()
     log_w = np.ascontiguousarray(np.log(weights), dtype=np.float64)
 
-    out_mix = np.empty(b, dtype=np.float64)
-    out_esr = np.empty(b, dtype=np.float64)
-
     if use_native and _BACKEND.available:
         _BACKEND.lib.e_audit_mixture_and_esr(
-            e.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            _ptr_f64(e),
             ctypes.c_int64(b),
             ctypes.c_int64(r),
-            rhos.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            log_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            _ptr_f64(rhos),
+            _ptr_f64(log_w),
             ctypes.c_int32(len(toggle_grid)),
-            out_mix.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            out_esr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            _ptr_f64(out_mix),
+            _ptr_f64(out_esr),
         )
         return out_mix, out_esr
 
+    safe_e = np.where(np.isnan(e) | (e <= 0.0), 0.0, np.minimum(e, _K_MAX_FINITE))
     log_terms = np.empty((len(toggle_grid), b, r), dtype=np.float64)
-    for k, rho in enumerate(toggle_grid):
-        step_e = np.maximum(1e-12, (1.0 - rho) + rho * np.maximum(e, 0.0))
-        log_terms[k] = float(log_w[k]) + np.cumsum(np.log(step_e), axis=1)
-    m_max = np.max(log_terms, axis=0)
-    mix_lw = m_max + np.log(np.sum(np.exp(log_terms - m_max[None, :, :]), axis=0))
-    out_mix = np.asarray(np.maximum(0.0, np.max(mix_lw, axis=1)), dtype=np.float64)
+    with np.errstate(over="ignore", invalid="ignore"):
+        for k, raw_rho in enumerate(toggle_grid):
+            rho = min(1.0, max(0.0, float(raw_rho))) if math.isfinite(raw_rho) else 0.0
+            raw_step = (1.0 - rho) + rho * safe_e
+            step_e = np.where(
+                np.isfinite(raw_step),
+                np.clip(raw_step, 1e-12, _K_MAX_FINITE),
+                _K_MAX_FINITE,
+            )
+            log_terms[k] = float(log_w[k]) + np.cumsum(np.log(step_e), axis=1)
+        m_max = np.max(log_terms, axis=0)
+        mix_lw = m_max + np.log(np.sum(np.exp(log_terms - m_max[None, :, :]), axis=0))
+    out_mix = np.asarray(
+        np.maximum(0.0, np.max(np.where(np.isfinite(mix_lw), mix_lw, 0.0), axis=1)),
+        dtype=np.float64,
+    )
 
     curr = np.zeros(b, dtype=np.float64)
     max_sr = np.zeros(b, dtype=np.float64)
     for step in range(r):
-        curr = (curr + 1.0) * np.maximum(e[:, step], 0.0)
+        er = safe_e[:, step]
+        base = curr + 1.0
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            overflow = (er > 0.0) & (base > (_K_MAX_FINITE / np.where(er > 0.0, er, 1.0)))
+            curr = np.where(er <= 0.0, 0.0, np.where(overflow, _K_MAX_FINITE, base * er))
         max_sr = np.maximum(max_sr, curr)
     return out_mix, max_sr
 
@@ -318,29 +410,56 @@ def csr_log_transition_step(
     idx = np.ascontiguousarray(indices, dtype=np.int32)
     lw = np.ascontiguousarray(log_weights, dtype=np.float64)
     ls = np.ascontiguousarray(log_state, dtype=np.float64)
+    if ip.ndim != 1 or idx.ndim != 1 or lw.ndim != 1 or ls.ndim != 1:
+        raise ValueError("Expected 1D CSR arrays and 1D log_state")
     n = int(ls.shape[0])
-    out = np.empty(n, dtype=np.float64)
+    if ip.shape[0] != n + 1:
+        raise ValueError(f"indptr length {ip.shape[0]} != num_nodes + 1 ({n + 1})")
+    if idx.shape[0] != lw.shape[0]:
+        raise ValueError(f"indices length {idx.shape[0]} != log_weights length {lw.shape[0]}")
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+
+    ip = _sanitize_offsets(ip, int(idx.shape[0]))
+    out = np.full(n, _K_NEG_INF, dtype=np.float64)
 
     if use_native and _BACKEND.available:
         _BACKEND.lib.e_audit_csr_log_step(
-            ip.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            lw.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            ls.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            _ptr_i32(ip),
+            _ptr_i32(idx),
+            _ptr_f64(lw),
+            _ptr_f64(ls),
             ctypes.c_int64(n),
-            out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            _ptr_f64(out),
         )
         return out
 
-    neg_inf = -1e30
+    max_e = int(ip[n])
+    if max_e <= 0:
+        return out
     for i in range(n):
         s, e = int(ip[i]), int(ip[i + 1])
-        if s >= e:
-            out[i] = neg_inf
+        if s < 0 or e <= s or s >= max_e or e > max_e:
+            out[i] = _K_NEG_INF
             continue
-        vals = ls[idx[s:e]] + lw[s:e]
-        m = float(np.max(vals))
-        out[i] = neg_inf if m <= neg_inf * 0.5 else m + float(np.log(np.sum(np.exp(vals - m))))
+        nbrs = idx[s:e]
+        valid_mask = (nbrs >= 0) & (nbrs < n)
+        if not np.any(valid_mask):
+            out[i] = _K_NEG_INF
+            continue
+        with np.errstate(over="ignore", invalid="ignore"):
+            vals = ls[nbrs[valid_mask]] + lw[s:e][valid_mask]
+            finite_vals = vals[np.isfinite(vals) & (vals > _K_NEG_INF * 0.5)]
+            if finite_vals.size == 0:
+                out[i] = _K_NEG_INF
+                continue
+            m = float(np.max(finite_vals))
+            sum_exp = float(np.sum(np.exp(finite_vals - m)))
+        out[i] = (
+            m + math.log(sum_exp)
+            if (sum_exp > 0.0 and math.isfinite(sum_exp))
+            else _K_NEG_INF
+        )
     return out
 
 
@@ -357,57 +476,91 @@ def nav_build_transitions(
     ip = np.ascontiguousarray(indptr, dtype=np.int32)
     idx = np.ascontiguousarray(indices, dtype=np.int32)
     dists = np.ascontiguousarray(edge_dists, dtype=np.float32)
+    if ip.ndim != 1 or ip.shape[0] < 1 or idx.ndim != 1 or dists.ndim != 1:
+        raise ValueError("Expected 1D CSR arrays with len(indptr) >= 1")
+    if idx.shape[0] != dists.shape[0]:
+        raise ValueError(f"indices length {idx.shape[0]} != edge_dists length {dists.shape[0]}")
+
     v = int(ip.shape[0] - 1)
     e_cnt = int(idx.shape[0])
+    fwd_lw = np.full(e_cnt, _K_NEG_INF, dtype=np.float64)
+    bwd_ip = np.zeros(v + 1, dtype=np.int32)
+    bwd_idx = np.zeros(e_cnt, dtype=np.int32)
+    bwd_lw = np.full(e_cnt, _K_NEG_INF, dtype=np.float64)
+    if v == 0 or e_cnt == 0:
+        return fwd_lw, bwd_ip, bwd_idx, bwd_lw
 
-    fwd_lw = np.empty(e_cnt, dtype=np.float64)
-    bwd_ip = np.empty(v + 1, dtype=np.int32)
-    bwd_idx = np.empty(e_cnt, dtype=np.int32)
-    bwd_lw = np.empty(e_cnt, dtype=np.float64)
+    ip = _sanitize_offsets(ip, e_cnt)
 
     if use_native and _BACKEND.available:
         _BACKEND.lib.e_audit_nav_build_transitions(
-            ip.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            dists.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            _ptr_i32(ip),
+            _ptr_i32(idx),
+            _ptr_f32(dists),
             ctypes.c_int64(v),
             ctypes.c_int64(e_cnt),
             ctypes.c_double(stay_prob),
             ctypes.c_double(step_scale_units),
-            fwd_lw.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            bwd_ip.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            bwd_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            bwd_lw.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            _ptr_f64(fwd_lw),
+            _ptr_i32(bwd_ip),
+            _ptr_i32(bwd_idx),
+            _ptr_f64(bwd_lw),
         )
         return fwd_lw, bwd_ip, bwd_idx, bwd_lw
 
+    safe_stay = min(1.0, max(0.0, float(stay_prob))) if math.isfinite(stay_prob) else 0.35
+    safe_scale = (
+        float(step_scale_units)
+        if (math.isfinite(step_scale_units) and step_scale_units > 1e-12)
+        else 1e-12
+    )
     raw_w = np.zeros(e_cnt, dtype=np.float64)
+    edge_valid = np.zeros(e_cnt, dtype=np.bool_)
     out_sum = np.zeros(v, dtype=np.float64)
     counts = np.zeros(v, dtype=np.int32)
+    counted_total = 0
     for i in range(v):
         s, e = int(ip[i]), int(ip[i + 1])
+        if s < 0 or e <= s or s >= e_cnt or e > e_cnt:
+            continue
         for k in range(s, e):
+            if edge_valid[k] or counted_total >= e_cnt:
+                continue
             j = int(idx[k])
-            if j == i:
-                w = stay_prob
-            else:
-                w = (1.0 - stay_prob) * math.exp(-float(dists[k]) / step_scale_units)
-            raw_w[k] = max(w, 1e-12)
-            out_sum[j] += raw_w[k]
+            if j < 0 or j >= v:
+                continue
+            dk_raw = float(dists[k])
+            dk = max(0.0, dk_raw) if math.isfinite(dk_raw) else 0.0
+            w = safe_stay if j == i else (1.0 - safe_stay) * math.exp(-dk / safe_scale)
+            safe_w = max(w, 1e-12) if math.isfinite(w) else 1e-12
+            raw_w[k] = safe_w
+            edge_valid[k] = True
+            out_sum[j] += safe_w
             counts[j] += 1
+            counted_total += 1
     for k in range(e_cnt):
-        fwd_lw[k] = math.log(raw_w[k] / max(out_sum[int(idx[k])], 1e-12))
+        if edge_valid[k]:
+            fwd_lw[k] = math.log(raw_w[k] / max(float(out_sum[int(idx[k])]), 1e-12))
     bwd_ip[0] = 0
     np.cumsum(counts, out=bwd_ip[1:])
     cursor = bwd_ip[:-1].copy()
+    edge_placed = np.zeros(e_cnt, dtype=np.bool_)
     for i in range(v):
         s, e = int(ip[i]), int(ip[i + 1])
+        if s < 0 or e <= s or s >= e_cnt or e > e_cnt:
+            continue
         for k in range(s, e):
+            if not edge_valid[k] or edge_placed[k]:
+                continue
             j = int(idx[k])
+            if j < 0 or j >= v:
+                continue
             pos = int(cursor[j])
-            bwd_idx[pos] = i
-            bwd_lw[pos] = fwd_lw[k]
             cursor[j] += 1
+            if 0 <= pos < e_cnt:
+                bwd_idx[pos] = i
+                bwd_lw[pos] = fwd_lw[k]
+            edge_placed[k] = True
     return fwd_lw, bwd_ip, bwd_idx, bwd_lw
 
 
@@ -419,24 +572,43 @@ def nearest_nodes_batch(
 ) -> NDArray[np.int32]:
     """O(1)-scratch OpenMP nearest NavMesh node index for (..., 3) world positions."""
     q = np.ascontiguousarray(queries_xyz, dtype=np.float32)
+    nodes = np.ascontiguousarray(node_coords_xyz, dtype=np.float32)
+    if q.ndim < 1 or q.shape[-1] != 3:
+        raise ValueError(f"Expected queries_xyz with shape (..., 3), got {q.shape}")
+    if nodes.ndim != 2 or nodes.shape[1] != 3:
+        raise ValueError(f"Expected node_coords_xyz with shape (V, 3), got {nodes.shape}")
     lead = q.shape[:-1]
     q_flat = q.reshape(-1, 3)
-    nodes = np.ascontiguousarray(node_coords_xyz, dtype=np.float32)
-    out = np.empty(q_flat.shape[0], dtype=np.int32)
+    if q_flat.shape[0] == 0:
+        return np.empty(lead, dtype=np.int32)
+    if nodes.shape[0] == 0:
+        return np.zeros(lead, dtype=np.int32)
 
+    out = np.zeros(q_flat.shape[0], dtype=np.int32)
     if use_native and _BACKEND.available:
         _BACKEND.lib.e_audit_nearest_nodes(
-            q_flat.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            _ptr_f32(q_flat),
             ctypes.c_int64(q_flat.shape[0]),
-            nodes.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            _ptr_f32(nodes),
             ctypes.c_int64(nodes.shape[0]),
-            out.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            _ptr_i32(out),
         )
         return out.reshape(lead)
 
-    diff = q_flat[:, None, :] - nodes[None, :, :]
-    idx: NDArray[np.int32] = np.argmin(np.sum(diff * diff, axis=-1), axis=-1).astype(np.int32)
-    return idx.reshape(lead)
+    q64 = q_flat.astype(np.float64)
+    n64 = nodes.astype(np.float64)
+    q_valid = np.all(np.isfinite(q64), axis=-1)
+    n_valid = np.all(np.isfinite(n64), axis=-1)
+    if not np.any(n_valid):
+        return out.reshape(lead)
+    safe_n64 = np.where(n_valid[:, None], n64, 0.0)
+    safe_q64 = np.where(q_valid[:, None], q64, 0.0)
+    diff = safe_q64[:, None, :] - safe_n64[None, :, :]
+    d2 = np.sum(diff * diff, axis=-1)
+    d2[:, ~n_valid] = np.inf
+    idx = np.argmin(d2, axis=-1).astype(np.int32)
+    idx[~q_valid] = 0
+    return np.asarray(idx, dtype=np.int32).reshape(lead)
 
 
 def team_potentials_round_native(
@@ -471,29 +643,45 @@ def team_potentials_round_native(
     snr = np.ascontiguousarray(sound_half_ranges, dtype=np.float32)
     sno = np.ascontiguousarray(sound_offsets, dtype=np.int32)
 
-    t_len, k_team = tp.shape[0], tp.shape[1]
-    v = nc.shape[0]
-    out = np.empty((t_len, v), dtype=np.float64)
+    if nc.ndim != 2 or nc.shape[1] != 3:
+        raise ValueError(f"Expected node_coords (V, 3), got {nc.shape}")
+    if tp.ndim != 3 or tp.shape[2] != 3:
+        raise ValueError(f"Expected team_pos (T, K, 3), got {tp.shape}")
+    t_len, k_team = int(tp.shape[0]), int(tp.shape[1])
+    v = int(nc.shape[0])
+    if ty.shape != (t_len, k_team) or ta.shape != (t_len, k_team) or tf.shape != (t_len, k_team):
+        raise ValueError("team_yaws_deg, team_alive, team_flash must match shape (T, K)")
+    if sm.ndim != 2 or sm.shape[1] != 3 or smo.shape != (t_len + 1,):
+        raise ValueError("Invalid smoke_xyz or smoke_offsets shape")
+    if sn.ndim != 2 or sn.shape[1] != 3 or snr.shape != (sn.shape[0],) or sno.shape != (t_len + 1,):
+        raise ValueError("Invalid sound_xyz, sound_half_ranges, or sound_offsets shape")
+
+    out = np.zeros((t_len, v), dtype=np.float64)
+    if t_len == 0 or v == 0:
+        return out
+
+    smo = _sanitize_offsets(smo, int(sm.shape[0]))
+    sno = _sanitize_offsets(sno, int(sn.shape[0]))
 
     _BACKEND.lib.e_audit_team_potentials_round(
-        nc.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        _ptr_f32(nc),
         ctypes.c_int64(v),
-        tp.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        ty.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        ta.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-        tf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        _ptr_f32(tp),
+        _ptr_f32(ty),
+        _ptr_u8(ta),
+        _ptr_f32(tf),
         ctypes.c_int64(t_len),
         ctypes.c_int32(k_team),
-        sm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        smo.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        sn.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        snr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        sno.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        _ptr_f32(sm),
+        _ptr_i32(smo),
+        _ptr_f32(sn),
+        _ptr_f32(snr),
+        _ptr_i32(sno),
         ctypes.c_double(smoke_radius),
         ctypes.c_double(los_killing_potential),
         ctypes.c_double(acoustic_sigma),
         ctypes.c_double(half_fov_deg),
-        out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        _ptr_f64(out),
     )
     return out
 
@@ -517,53 +705,63 @@ def sb_sample_round_native(
     """Run full Forward-Backward + M-sample OpenMP ancestral sampling in ONE C++20 call."""
     if not (use_native and _BACKEND.available):
         return None
+    if num_samples < 0:
+        raise ValueError(f"num_samples must be >= 0, got {num_samples}")
     pot = np.ascontiguousarray(potentials, dtype=np.float64)
-    steps, v = pot.shape
+    if pot.ndim != 2:
+        raise ValueError(f"Expected 2D potentials (T, V), got {pot.shape}")
+    steps, v = int(pot.shape[0]), int(pot.shape[1])
     f_ip = np.ascontiguousarray(fwd_indptr, dtype=np.int32)
     f_idx = np.ascontiguousarray(fwd_indices, dtype=np.int32)
     f_lw = np.ascontiguousarray(fwd_log_w, dtype=np.float64)
     b_ip = np.ascontiguousarray(bwd_indptr, dtype=np.int32)
     b_idx = np.ascontiguousarray(bwd_indices, dtype=np.int32)
     b_lw = np.ascontiguousarray(bwd_log_w, dtype=np.float64)
+    if f_ip.shape != (v + 1,) or b_ip.shape != (v + 1,):
+        raise ValueError("fwd_indptr and bwd_indptr must have shape (V + 1,)")
+    if f_idx.ndim != 1 or f_lw.shape != f_idx.shape or b_idx.ndim != 1 or b_lw.shape != b_idx.shape:
+        raise ValueError("CSR indices and log-weight arrays must be 1D with matching lengths")
 
-    pin_ptr = (
-        np.ascontiguousarray(pin_nodes_arr, dtype=np.int32).ctypes.data_as(
-            ctypes.POINTER(ctypes.c_int32)
-        )
+    # Keep contiguous optional buffers bound to local variables across the ctypes call (GC-safe!)
+    pin_buf = (
+        np.ascontiguousarray(pin_nodes_arr, dtype=np.int32)
         if pin_nodes_arr is not None
-        else ctypes.POINTER(ctypes.c_int32)()
+        else None
     )
-    prior_ptr = (
-        np.ascontiguousarray(prior_log_prob, dtype=np.float64).ctypes.data_as(
-            ctypes.POINTER(ctypes.c_double)
-        )
+    prior_buf = (
+        np.ascontiguousarray(prior_log_prob, dtype=np.float64)
         if prior_log_prob is not None
-        else ctypes.POINTER(ctypes.c_double)()
+        else None
     )
-    out_trajs = np.empty((num_samples, steps), dtype=np.int32)
+    if pin_buf is not None and pin_buf.shape != (steps,):
+        raise ValueError(f"Expected pin_nodes_arr shape ({steps},), got {pin_buf.shape}")
+    if prior_buf is not None and prior_buf.shape != (v,):
+        raise ValueError(f"Expected prior_log_prob shape ({v},), got {prior_buf.shape}")
+
+    out_trajs = np.zeros((num_samples, steps), dtype=np.int32)
     out_lg = np.empty((steps, v), dtype=np.float64) if return_log_gamma else None
-    lg_ptr = (
-        out_lg.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-        if out_lg is not None
-        else ctypes.POINTER(ctypes.c_double)()
-    )
+    if steps == 0 or v == 0:
+        return out_trajs, out_lg
+
+    f_ip = _sanitize_offsets(f_ip, int(f_idx.shape[0]))
+    b_ip = _sanitize_offsets(b_ip, int(b_idx.shape[0]))
 
     _BACKEND.lib.e_audit_sb_sample_round(
-        f_ip.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        f_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        f_lw.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-        b_ip.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        b_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        b_lw.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-        pot.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-        pin_ptr,
-        prior_ptr,
+        _ptr_i32(f_ip),
+        _ptr_i32(f_idx),
+        _ptr_f64(f_lw),
+        _ptr_i32(b_ip),
+        _ptr_i32(b_idx),
+        _ptr_f64(b_lw),
+        _ptr_f64(pot),
+        _ptr_i32(pin_buf),
+        _ptr_f64(prior_buf),
         ctypes.c_int64(steps),
         ctypes.c_int64(v),
         ctypes.c_int64(num_samples),
         ctypes.c_uint64(seed & 0xFFFFFFFFFFFFFFFF),
-        out_trajs.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        lg_ptr,
+        _ptr_i32(out_trajs),
+        _ptr_f64(out_lg),
     )
     return out_trajs, out_lg
 
@@ -586,19 +784,30 @@ def occluded_align_scores_native(
     pi = np.ascontiguousarray(player_pitch_deg, dtype=np.float32)
     et = np.ascontiguousarray(enemy_trajs, dtype=np.float32)
     om = np.ascontiguousarray(occluded_mask, dtype=np.uint8)
+    if et.ndim != 3 or et.shape[2] != 3:
+        raise ValueError(f"Expected enemy_trajs shape (K, T, 3), got {et.shape}")
     k_cand, steps, _ = et.shape
-    out = np.empty(k_cand, dtype=np.float64)
+    if (
+        pp.shape != (steps, 3)
+        or py.shape != (steps,)
+        or pi.shape != (steps,)
+        or om.shape != (steps,)
+    ):
+        raise ValueError("player_pos, yaw, pitch, and occluded_mask must align with T")
+    out = np.zeros(k_cand, dtype=np.float64)
+    if k_cand == 0 or steps == 0:
+        return out
 
     _BACKEND.lib.e_audit_occluded_align_scores(
-        pp.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        py.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        pi.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        et.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        om.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        _ptr_f32(pp),
+        _ptr_f32(py),
+        _ptr_f32(pi),
+        _ptr_f32(et),
+        _ptr_u8(om),
         ctypes.c_int64(k_cand),
         ctypes.c_int64(steps),
         ctypes.c_double(sharpness_deg),
-        out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        _ptr_f64(out),
     )
     return out
 
@@ -613,25 +822,46 @@ def mu_law_quantize_np(
 ) -> NDArray[np.int32]:
     """Quantize continuous deltas into [0, num_bins - 1] using mu-law companding."""
     arr = np.ascontiguousarray(values, dtype=np.float32)
+    if arr.size == 0:
+        return np.empty(arr.shape, dtype=np.int32)
+    if num_bins <= 1:
+        return np.zeros(arr.shape, dtype=np.int32)
     flat = arr.reshape(-1)
-    out = np.empty(flat.shape[0], dtype=np.int32)
+    out = np.zeros(flat.shape[0], dtype=np.int32)
 
     if use_native and _BACKEND.available:
         _BACKEND.lib.e_audit_mu_law_quantize(
-            flat.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            _ptr_f32(flat),
             ctypes.c_int64(flat.shape[0]),
             ctypes.c_float(max_abs),
             ctypes.c_float(mu),
             ctypes.c_int32(num_bins),
-            out.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            _ptr_i32(out),
         )
         return out.reshape(arr.shape)
 
-    safe_max = max(max_abs, 1e-6)
-    norm = np.clip(flat / safe_max, -1.0, 1.0)
-    companded = np.sign(norm) * np.log1p(mu * np.abs(norm)) / np.log1p(mu)
-    idx = np.rint((companded + 1.0) * ((num_bins - 1) * 0.5)).astype(np.int32)
-    clipped: NDArray[np.int32] = np.clip(idx, 0, num_bins - 1).reshape(arr.shape)
+    safe_max = float(max_abs) if (math.isfinite(max_abs) and max_abs > 1e-6) else 1e-6
+    use_mu = math.isfinite(mu) and mu > 1e-6
+    safe_mu = float(mu) if use_mu else 0.0
+    f64 = flat.astype(np.float64)
+    with np.errstate(over="ignore", invalid="ignore"):
+        norm = np.where(
+            np.isnan(f64),
+            0.0,
+            np.where(
+                np.isposinf(f64),
+                1.0,
+                np.where(np.isneginf(f64), -1.0, np.clip(f64 / safe_max, -1.0, 1.0)),
+            ),
+        )
+        if use_mu:
+            sign = np.where(norm >= 0.0, 1.0, -1.0)
+            companded = sign * np.log1p(safe_mu * np.abs(norm)) / math.log1p(safe_mu)
+        else:
+            companded = norm
+        idx = np.rint((companded + 1.0) * ((num_bins - 1) * 0.5))
+        idx = np.where(np.isfinite(idx), idx, float(num_bins // 2))
+    clipped: NDArray[np.int32] = np.clip(idx, 0, num_bins - 1).astype(np.int32).reshape(arr.shape)
     return clipped
 
 
@@ -655,14 +885,22 @@ def sb_rabiner_sample_round_native(
     """Rabiner linear-domain scaled Forward-Backward / Causal Filter + M-sample C++20 sampler."""
     if not (use_native and _BACKEND.available):
         return None
+    if num_samples < 0:
+        raise ValueError(f"num_samples must be >= 0, got {num_samples}")
     pot = np.ascontiguousarray(potentials, dtype=np.float64)
-    steps, v = pot.shape
+    if pot.ndim != 2:
+        raise ValueError(f"Expected 2D potentials (T, V), got {pot.shape}")
+    steps, v = int(pot.shape[0]), int(pot.shape[1])
     f_ip = np.ascontiguousarray(fwd_indptr, dtype=np.int32)
     f_idx = np.ascontiguousarray(fwd_indices, dtype=np.int32)
     fw = np.ascontiguousarray(fwd_w, dtype=np.float64)
     b_ip = np.ascontiguousarray(bwd_indptr, dtype=np.int32)
     b_idx = np.ascontiguousarray(bwd_indices, dtype=np.int32)
     bw = np.ascontiguousarray(bwd_w, dtype=np.float64)
+    if f_ip.shape != (v + 1,) or b_ip.shape != (v + 1,):
+        raise ValueError("fwd_indptr and bwd_indptr must have shape (V + 1,)")
+    if f_idx.ndim != 1 or fw.shape != f_idx.shape or b_idx.ndim != 1 or bw.shape != b_idx.shape:
+        raise ValueError("CSR indices and weight arrays must be 1D with matching lengths")
 
     pin_buf = (
         np.ascontiguousarray(pin_nodes_arr, dtype=np.int32)
@@ -674,43 +912,37 @@ def sb_rabiner_sample_round_native(
         if prior_prob is not None
         else None
     )
-    pin_ptr = (
-        pin_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
-        if pin_buf is not None
-        else ctypes.POINTER(ctypes.c_int32)()
-    )
-    prior_ptr = (
-        prior_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-        if prior_buf is not None
-        else ctypes.POINTER(ctypes.c_double)()
-    )
+    if pin_buf is not None and pin_buf.shape != (steps,):
+        raise ValueError(f"Expected pin_nodes_arr shape ({steps},), got {pin_buf.shape}")
+    if prior_buf is not None and prior_buf.shape != (v,):
+        raise ValueError(f"Expected prior_prob shape ({v},), got {prior_buf.shape}")
 
-    out_trajs = np.empty((num_samples, steps), dtype=np.int32)
+    out_trajs = np.zeros((num_samples, steps), dtype=np.int32)
     out_gamma = np.empty((steps, v), dtype=np.float64) if return_gamma else None
-    gamma_ptr = (
-        out_gamma.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-        if out_gamma is not None
-        else ctypes.POINTER(ctypes.c_double)()
-    )
+    if steps == 0 or v == 0:
+        return out_trajs, out_gamma, 0.0
+
+    f_ip = _sanitize_offsets(f_ip, int(f_idx.shape[0]))
+    b_ip = _sanitize_offsets(b_ip, int(b_idx.shape[0]))
     log_z = ctypes.c_double(0.0)
 
     _BACKEND.lib.e_audit_sb_rabiner_sample_round(
-        f_ip.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        f_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        fw.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-        b_ip.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        b_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        bw.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-        pot.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-        pin_ptr,
-        prior_ptr,
+        _ptr_i32(f_ip),
+        _ptr_i32(f_idx),
+        _ptr_f64(fw),
+        _ptr_i32(b_ip),
+        _ptr_i32(b_idx),
+        _ptr_f64(bw),
+        _ptr_f64(pot),
+        _ptr_i32(pin_buf),
+        _ptr_f64(prior_buf),
         ctypes.c_int64(steps),
         ctypes.c_int64(v),
         ctypes.c_int64(num_samples),
         ctypes.c_int32(1 if causal_only else 0),
         ctypes.c_uint64(seed & 0xFFFFFFFFFFFFFFFF),
-        out_trajs.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        gamma_ptr,
+        _ptr_i32(out_trajs),
+        _ptr_f64(out_gamma),
         ctypes.byref(log_z),
     )
     return out_trajs, out_gamma, float(log_z.value)
@@ -729,11 +961,13 @@ def pmbm_exact5_batch(
         raise ValueError(f"Expected (B, N, N) with 1 <= N <= 5, got {arr.shape}")
     b, n, _ = arr.shape
     out = np.empty((b, n, n), dtype=np.float64)
+    if b == 0:
+        return out
     _BACKEND.lib.e_audit_pmbm_exact5(
-        arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        _ptr_f64(arr),
         ctypes.c_int64(b),
         ctypes.c_int32(n),
-        out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        _ptr_f64(out),
     )
     return out
 
@@ -784,6 +1018,27 @@ def team_potentials_pvs_round_native(
     snr = np.ascontiguousarray(sound_half_ranges, dtype=np.float32)
     sno = np.ascontiguousarray(sound_offsets, dtype=np.int32)
 
+    if nc.ndim != 2 or nc.shape[1] != 3:
+        raise ValueError(f"Expected node_coords (V, 3), got {nc.shape}")
+    if tp.ndim != 3 or tp.shape[2] != 3:
+        raise ValueError(f"Expected team_pos (T, K, 3), got {tp.shape}")
+    t_len, k_team = int(tp.shape[0]), int(tp.shape[1])
+    v = int(nc.shape[0])
+    tk = (t_len, k_team)
+    if (
+        tn.shape != tk
+        or ty.shape != tk
+        or tpi.shape != tk
+        or td.shape != tk
+        or ta.shape != tk
+        or tf.shape != tk
+    ):
+        raise ValueError("All per-teammate arrays must match shape (T, K)")
+    if sm.ndim != 2 or sm.shape[1] != 3 or smo.shape != (t_len + 1,):
+        raise ValueError("Invalid smoke_xyz or smoke_offsets shape")
+    if sn.ndim != 2 or sn.shape[1] != 3 or snr.shape != (sn.shape[0],) or sno.shape != (t_len + 1,):
+        raise ValueError("Invalid sound_xyz, sound_half_ranges, or sound_offsets shape")
+
     pvs_b = (
         np.ascontiguousarray(pvs_any_bits, dtype=np.uint64)
         if pvs_any_bits is not None
@@ -794,44 +1049,60 @@ def team_potentials_pvs_round_native(
     he_o = np.ascontiguousarray(he_offsets, dtype=np.int32) if he_offsets is not None else None
     sn_n = np.ascontiguousarray(sound_nodes, dtype=np.int32) if sound_nodes is not None else None
 
-    t_len, k_team = tp.shape[0], tp.shape[1]
-    v = nc.shape[0]
+    required_words = (v + 63) // 64
+    if pvs_b is not None and (
+        pvs_b.ndim != 2 or pvs_b.shape[0] != v or pvs_b.shape[1] < required_words
+    ):
+        raise ValueError(
+            f"Expected pvs_any_bits shape ({v}, >={required_words}), got {pvs_b.shape}"
+        )
+    if pvs_f is not None and pvs_f.shape != (v, v):
+        raise ValueError(f"Expected pvs_frac_u8 shape ({v}, {v}), got {pvs_f.shape}")
+    if (he_x is None) != (he_o is None):
+        he_x = None
+        he_o = None
+    elif (
+        he_x is not None
+        and he_o is not None
+        and (he_x.ndim != 2 or he_x.shape[1] != 3 or he_o.shape != (t_len + 1,))
+    ):
+        raise ValueError("Invalid he_xyz or he_offsets shape")
+    if sn_n is not None and sn_n.shape != (sn.shape[0],):
+        raise ValueError(f"Expected sound_nodes shape ({sn.shape[0]},), got {sn_n.shape}")
+
+    out = np.zeros((t_len, v), dtype=np.float64)
+    if t_len == 0 or v == 0:
+        return out
+
+    smo = _sanitize_offsets(smo, int(sm.shape[0]))
+    sno = _sanitize_offsets(sno, int(sn.shape[0]))
+    if he_x is not None and he_o is not None:
+        he_o = _sanitize_offsets(he_o, int(he_x.shape[0]))
     pvs_words = int(pvs_b.shape[1]) if pvs_b is not None else 0
-    out = np.empty((t_len, v), dtype=np.float64)
 
     _BACKEND.lib.e_audit_team_potentials_pvs_round(
-        nc.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        _ptr_f32(nc),
         ctypes.c_int64(v),
-        pvs_b.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64))
-        if pvs_b is not None
-        else ctypes.POINTER(ctypes.c_uint64)(),
-        pvs_f.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
-        if pvs_f is not None
-        else ctypes.POINTER(ctypes.c_uint8)(),
+        _ptr_u64(pvs_b),
+        _ptr_u8(pvs_f),
         ctypes.c_int32(pvs_words),
-        tn.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        tp.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        ty.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        tpi.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        td.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        ta.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-        tf.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        _ptr_i32(tn),
+        _ptr_f32(tp),
+        _ptr_f32(ty),
+        _ptr_f32(tpi),
+        _ptr_f32(td),
+        _ptr_u8(ta),
+        _ptr_f32(tf),
         ctypes.c_int64(t_len),
         ctypes.c_int32(k_team),
-        sm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        smo.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        he_x.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-        if he_x is not None
-        else ctypes.POINTER(ctypes.c_float)(),
-        he_o.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
-        if he_o is not None
-        else ctypes.POINTER(ctypes.c_int32)(),
-        sn.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        snr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        sn_n.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
-        if sn_n is not None
-        else ctypes.POINTER(ctypes.c_int32)(),
-        sno.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        _ptr_f32(sm),
+        _ptr_i32(smo),
+        _ptr_f32(he_x),
+        _ptr_i32(he_o),
+        _ptr_f32(sn),
+        _ptr_f32(snr),
+        _ptr_i32(sn_n),
+        _ptr_i32(sno),
         ctypes.c_double(smoke_radius),
         ctypes.c_double(he_hole_radius),
         ctypes.c_double(wall_audio_atten),
@@ -839,7 +1110,7 @@ def team_potentials_pvs_round_native(
         ctypes.c_double(acoustic_sigma),
         ctypes.c_double(half_hfov_deg),
         ctypes.c_double(half_vfov_deg),
-        out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        _ptr_f64(out),
     )
     return out
 
@@ -856,43 +1127,56 @@ def nav_apsp_native(
     ip = np.ascontiguousarray(out_indptr, dtype=np.int32)
     idx = np.ascontiguousarray(out_indices, dtype=np.int32)
     ds = np.ascontiguousarray(out_dists, dtype=np.float32)
+    if ip.ndim != 1 or ip.shape[0] < 1 or idx.ndim != 1 or ds.ndim != 1:
+        raise ValueError("Expected 1D CSR arrays with len(out_indptr) >= 1")
+    if idx.shape[0] != ds.shape[0]:
+        raise ValueError(f"out_indices length {idx.shape[0]} != out_dists length {ds.shape[0]}")
+
     v = int(ip.shape[0] - 1)
     dist_mat = np.full((v, v), np.inf, dtype=np.float32)
     hop_mat = np.empty((v, v), dtype=np.int32) if return_next_hop else None
+    if v == 0:
+        return dist_mat, hop_mat
+
+    ip = _sanitize_offsets(ip, int(idx.shape[0]))
 
     if use_native and _BACKEND.available:
-        hop_ptr = (
-            hop_mat.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
-            if hop_mat is not None
-            else ctypes.POINTER(ctypes.c_int32)()
-        )
         _BACKEND.lib.e_audit_nav_apsp(
-            ip.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            ds.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            _ptr_i32(ip),
+            _ptr_i32(idx),
+            _ptr_f32(ds),
             ctypes.c_int64(v),
-            dist_mat.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            hop_ptr,
+            _ptr_f32(dist_mat),
+            _ptr_i32(hop_mat),
         )
         return dist_mat, hop_mat
 
     import heapq
 
+    max_e = int(ip[v])
     for src in range(v):
         dist_mat[src, src] = 0.0
         if hop_mat is not None:
             hop_mat[src, :] = src
+        if max_e <= 0:
+            continue
         pq: list[tuple[float, int]] = [(0.0, src)]
         while pq:
             d, u = heapq.heappop(pq)
-            if d > float(dist_mat[src, u]):
+            if u < 0 or u >= v or d > float(dist_mat[src, u]):
                 continue
-            for k in range(int(ip[u]), int(ip[u + 1])):
+            s, e = int(ip[u]), int(ip[u + 1])
+            if s < 0 or e <= s or s >= max_e or e > max_e:
+                continue
+            for k in range(s, e):
                 nxt = int(idx[k])
-                if nxt == u:
+                if nxt < 0 or nxt >= v or nxt == u:
                     continue
-                nd = d + float(ds[k])
-                if nd < float(dist_mat[src, nxt]):
+                w = float(ds[k])
+                if not math.isfinite(w) or w < 0.0:
+                    continue
+                nd = d + w
+                if math.isfinite(nd) and nd < float(dist_mat[src, nxt]):
                     dist_mat[src, nxt] = nd
                     if hop_mat is not None:
                         hop_mat[src, nxt] = nxt if u == src else int(hop_mat[src, u])
@@ -915,37 +1199,74 @@ def kinetic_ctmc_step_native(
     idx = np.ascontiguousarray(indices, dtype=np.int32)
     pw = np.ascontiguousarray(p_weights, dtype=np.float64)
     st = np.ascontiguousarray(state_in, dtype=np.float64)
+    if ip.ndim != 1 or idx.ndim != 1 or pw.ndim != 1 or st.ndim != 1:
+        raise ValueError("Expected 1D CSR arrays and 1D state_in")
     n = int(st.shape[0])
+    if ip.shape[0] != n + 1:
+        raise ValueError(f"indptr length {ip.shape[0]} != n_states + 1 ({n + 1})")
+    if idx.shape[0] != pw.shape[0]:
+        raise ValueError(f"indices length {idx.shape[0]} != p_weights length {pw.shape[0]}")
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+
+    ip = _sanitize_offsets(ip, int(idx.shape[0]))
     out = np.empty(n, dtype=np.float64)
 
     if use_native and _BACKEND.available:
         _BACKEND.lib.e_audit_kinetic_ctmc_step(
-            ip.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            pw.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            st.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            _ptr_i32(ip),
+            _ptr_i32(idx),
+            _ptr_f64(pw),
+            _ptr_f64(st),
             ctypes.c_int64(n),
             ctypes.c_double(gamma_dt),
             ctypes.c_int32(order_p),
-            out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            _ptr_f64(out),
         )
         return out
 
-    cur = st.copy()
-    coeff = math.exp(-gamma_dt)
-    out[:] = coeff * cur
-    for k in range(1, order_p + 1):
-        coeff *= gamma_dt / float(k)
+    unif = 1.0 / float(n)
+    cur = np.where(np.isfinite(st) & (st > 0.0), st, 0.0)
+    in_sum = float(np.sum(cur))
+    if in_sum > 1e-300 and math.isfinite(in_sum):
+        cur = cur / in_sum
+    else:
+        cur = np.full(n, unif, dtype=np.float64)
+
+    safe_gdt = float(gamma_dt) if (math.isfinite(gamma_dt) and gamma_dt > 0.0) else 0.0
+    max_e = int(ip[n])
+    safe_p = min(int(order_p), 4096) if (safe_gdt > 0.0 and max_e > 0 and order_p > 0) else 0
+
+    if safe_p == 0:
+        coeffs = [1.0]
+    else:
+        log_gdt = math.log(safe_gdt)
+        log_c = [0.0] + [k * log_gdt - math.lgamma(k + 1.0) for k in range(1, safe_p + 1)]
+        max_lc = max(log_c)
+        coeffs = [math.exp(lc - max_lc) if (lc - max_lc) > -745.0 else 0.0 for lc in log_c]
+
+    safe_pw = np.where(np.isfinite(pw) & (pw > 0.0), pw, 0.0)
+    out[:] = coeffs[0] * cur
+    for k in range(1, safe_p + 1):
         nxt = np.zeros(n, dtype=np.float64)
         for i in range(n):
             s, e = int(ip[i]), int(ip[i + 1])
-            if s < e:
-                nxt[i] = float(np.dot(cur[idx[s:e]], pw[s:e]))
-        out += coeff * nxt
+            if s < 0 or e <= s or s >= max_e or e > max_e:
+                continue
+            nbrs = idx[s:e]
+            valid = (nbrs >= 0) & (nbrs < n)
+            if np.any(valid):
+                acc = float(np.dot(cur[nbrs[valid]], safe_pw[s:e][valid]))
+                nxt[i] = acc if (math.isfinite(acc) and acc > 0.0) else 0.0
+        out += coeffs[k] * nxt
         cur = nxt
+
+    out = np.where(np.isfinite(out) & (out > 0.0), out, 0.0)
     total = float(np.sum(out))
-    if total > 1e-300:
+    if total > 1e-300 and math.isfinite(total):
         out /= total
+    else:
+        out.fill(unif)
     return out
 
 
@@ -986,31 +1307,56 @@ def dma_multimodal_scores_native(
     )
     ad = np.ascontiguousarray(apsp_dist, dtype=np.float32) if apsp_dist is not None else None
 
+    if et.ndim != 3 or et.shape[2] != 3:
+        raise ValueError(f"Expected enemy_trajs_xyz shape (K, T, 3), got {et.shape}")
     k_cand, steps, _ = et.shape
-    v = num_nodes if num_nodes > 0 else (int(sa.shape[0]) if sa is not None else 0)
-    out = np.empty((k_cand, 4), dtype=np.float64)
+    if (
+        en.shape != (k_cand, steps)
+        or pp.shape != (steps, 3)
+        or pn.shape != (steps,)
+        or pv.shape != (steps,)
+        or py.shape != (steps,)
+        or ppi.shape != (steps,)
+        or pvu.shape != (steps,)
+        or om.shape != (steps,)
+    ):
+        raise ValueError("Player and enemy trajectory arrays must have consistent (K, T) shapes")
+
+    if num_nodes > 0:
+        v = int(num_nodes)
+    elif sa is not None:
+        v = int(sa.shape[0])
+    elif ad is not None:
+        v = int(ad.shape[0])
+    else:
+        v = 0
+
+    if sa is not None and (sa.ndim != 1 or sa.shape[0] < v):
+        raise ValueError(f"Expected site_affinity shape (>={v},), got {sa.shape}")
+    if ad is not None and (ad.ndim != 2 or ad.shape[0] != ad.shape[1] or ad.shape[0] < v):
+        raise ValueError(f"Expected apsp_dist square shape (>={v}, >={v}), got {ad.shape}")
+
+    out = np.zeros((k_cand, 4), dtype=np.float64)
+    if k_cand == 0 or steps == 0:
+        return out
 
     _BACKEND.lib.e_audit_dma_multimodal_scores(
-        pp.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        pn.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        pv.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        py.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        ppi.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        pvu.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        sa.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-        if sa is not None
-        else ctypes.POINTER(ctypes.c_float)(),
-        ad.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-        if ad is not None
-        else ctypes.POINTER(ctypes.c_float)(),
+        _ptr_f32(pp),
+        _ptr_i32(pn),
+        _ptr_f32(pv),
+        _ptr_f32(py),
+        _ptr_f32(ppi),
+        _ptr_f32(pvu),
+        _ptr_f32(sa),
+        _ptr_f32(ad),
         ctypes.c_int64(v),
-        et.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        en.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        om.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        _ptr_f32(et),
+        _ptr_i32(en),
+        _ptr_u8(om),
         ctypes.c_int64(k_cand),
         ctypes.c_int64(steps),
         ctypes.c_double(side_sign),
         ctypes.c_double(sharpness_deg),
-        out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        _ptr_f64(out),
     )
     return out

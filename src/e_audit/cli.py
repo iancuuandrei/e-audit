@@ -56,6 +56,8 @@ def _cmd_nav_audit_demo(args: argparse.Namespace) -> None:
     cfg = MODEL_PRESETS["fast_1m"]
     graph = build_synthetic_corridor_arena()
     n_rounds = int(args.rounds)
+    if n_rounds <= 0:
+        raise ValueError(f"--rounds must be >= 1, got {n_rounds}")
 
     # Zero mass on left side of concrete wall for hidden enemy behind wall
     base_pot = np.zeros((32, graph.num_nodes), dtype=np.float64)
@@ -107,6 +109,9 @@ def _cmd_nav_audit_demo(args: argparse.Namespace) -> None:
 
 
 def _cmd_smoke_train(args: argparse.Namespace) -> None:
+    n_steps = int(args.steps)
+    if n_steps <= 0:
+        raise ValueError(f"--steps must be >= 1, got {n_steps}")
     cfg = MODEL_PRESETS[args.preset]
     torch.manual_seed(13)
     model = NeuralOccludedActionScorer(cfg)
@@ -114,7 +119,7 @@ def _cmd_smoke_train(args: argparse.Namespace) -> None:
 
     history: list[dict[str, float]] = []
     bsz, steps, m_cf = 8, 24, 16
-    for step in range(args.steps):
+    for step in range(n_steps):
         p_feat = torch.randn(bsz, steps, cfg.player_feat_dim)
         rel_true = torch.randn(bsz, steps, cfg.rel_enemy_feat_dim) + 0.35
         rel_cf = torch.randn(bsz, m_cf, steps, cfg.rel_enemy_feat_dim)
@@ -141,6 +146,8 @@ def _cmd_benchmark_v2(args: argparse.Namespace) -> None:
     graph = build_synthetic_corridor_arena()
     audio = SteamAudioMapModel.from_navgraph(graph)
     n_rounds = int(args.rounds)
+    if n_rounds <= 0:
+        raise ValueError(f"--rounds must be >= 1, got {n_rounds}")
 
     base_pot = np.zeros((32, graph.num_nodes), dtype=np.float64)
     base_pot[:, graph.coords[:, 0] <= 100.0] = 8.0

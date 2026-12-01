@@ -28,16 +28,28 @@ def main() -> None:
     parser.add_argument("--rounds", type=int, default=8)
     parser.add_argument("--out", default="results/ablation_summary.json")
     args = parser.parse_args()
+    if args.rounds <= 0:
+        raise ValueError(f"--rounds must be >= 1, got {args.rounds}")
 
-    spec = yaml.safe_load(Path(args.matrix).read_text(encoding="utf-8"))
-    base_cfg = MODEL_PRESETS[spec.get("base_preset", "fast_1m")]
+    matrix_path = Path(args.matrix)
+    if not matrix_path.is_file():
+        raise FileNotFoundError(f"Ablation matrix not found: {matrix_path}")
+    spec = yaml.safe_load(matrix_path.read_text(encoding="utf-8"))
+    if not isinstance(spec, dict) or not isinstance(spec.get("ablations"), list):
+        raise ValueError(f"Malformed ablation matrix YAML in {matrix_path}")
+    preset_name = str(spec.get("base_preset", "fast_1m"))
+    if preset_name not in MODEL_PRESETS:
+        raise ValueError(
+            f"Unknown base_preset {preset_name!r}; expected one of {sorted(MODEL_PRESETS)}"
+        )
+    base_cfg = MODEL_PRESETS[preset_name]
     graph = build_synthetic_corridor_arena()
     base_pot = np.zeros((24, graph.num_nodes), dtype=np.float64)
     base_pot[:, graph.coords[:, 0] <= 100.0] = 8.0
 
     rows: list[dict[str, Any]] = []
     for entry in spec["ablations"]:
-        cfg = _apply_overrides(base_cfg, entry.get("overrides", {}))
+        cfg = _apply_overrides(base_cfg, entry.get("overrides") or {})
         clean_e: list[float] = []
         esp_e: list[float] = []
         for r in range(args.rounds):
@@ -60,8 +72,8 @@ def main() -> None:
             esp_e.append(res_h.round_evalue)
         rows.append(
             {
-                "name": entry["name"],
-                "description": entry["description"],
+                "name": entry.get("name", "unnamed"),
+                "description": entry.get("description", ""),
                 "clean_mean_e": round(float(np.mean(clean_e)), 4),
                 "esp_mean_e": round(float(np.mean(esp_e)), 4),
             }

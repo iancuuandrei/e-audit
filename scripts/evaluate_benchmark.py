@@ -25,7 +25,22 @@ def main() -> None:
     parser.add_argument("--matches", type=int, default=10)
     parser.add_argument("--rounds", type=int, default=20)
     parser.add_argument("--out", default="results/server_native_benchmark.json")
+    parser.add_argument(
+        "--forensic-out",
+        default=None,
+        help="Optional output path for sample forensic round JSON bundle.",
+    )
     args = parser.parse_args()
+    if args.matches <= 0:
+        raise ValueError(f"--matches must be >= 1, got {args.matches}")
+    if args.rounds <= 0:
+        raise ValueError(f"--rounds must be >= 1, got {args.rounds}")
+
+    forensic_out = (
+        Path(args.forensic_out)
+        if args.forensic_out is not None
+        else Path(args.out).with_name("sample_forensic_round.json")
+    )
 
     cfg = MODEL_PRESETS["fast_1m"]
     graph = build_synthetic_corridor_arena()
@@ -62,7 +77,7 @@ def main() -> None:
             cheat_mat[m, r] = res_h.round_evalue
             if not last_bundle_saved and esp > 0.0:
                 export_forensic_round_bundle(
-                    "results/sample_forensic_round.json",
+                    forensic_out,
                     graph=graph,
                     player_xyz=rnd_h.positions[:, 0, :],
                     true_enemy_xyz=rnd_h.positions[:, 5, :],

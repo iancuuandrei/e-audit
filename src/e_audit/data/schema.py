@@ -57,7 +57,7 @@ def classify_weapon_id(item_def_idx: int) -> int:
 
 def classify_weapon_name(name: str) -> tuple[int, bool]:
     """Map CS2 `active_weapon_name` string to `(weapon_class, is_silenced)`."""
-    low = name.lower()
+    low = str(name).lower() if name is not None else ""
     is_silenced = (
         ("silencer" in low)
         or ("m4a1_s" in low)
@@ -69,15 +69,27 @@ def classify_weapon_name(name: str) -> tuple[int, bool]:
     )
     if "c4" in low:
         return WEAPON_CLASS_C4, False
-    if any(g in low for g in ("flash", "hegrenade", "smoke", "molotov", "incgrenade", "decoy")):
+    if any(
+        g in low
+        for g in (
+            "flash",
+            "hegrenade",
+            "he grenade",
+            "smoke",
+            "molotov",
+            "incgrenade",
+            "incendiary",
+            "decoy",
+        )
+    ):
         return WEAPON_CLASS_GRENADE, False
     if "knife" in low or "bayonet" in low or "karambit" in low or "dagger" in low:
         return WEAPON_CLASS_KNIFE, False
-    if any(s in low for s in ("awp", "ssg08", "scar20", "g3sg1")):
+    if any(s in low for s in ("awp", "ssg08", "ssg 08", "ssg-08", "scar20", "scar-20", "g3sg1")):
         return WEAPON_CLASS_SNIPER, False
     pistols = (
-        "glock", "usp", "hkp2000", "p250", "deagle",
-        "tec9", "fiveseven", "cz75", "elite", "revolver",
+        "glock", "usp", "hkp2000", "p2000", "p250", "deagle",
+        "tec9", "tec-9", "fiveseven", "five-seven", "cz75", "elite", "revolver",
     )
     if any(p in low for p in pistols):
         return WEAPON_CLASS_PISTOL, is_silenced
@@ -94,14 +106,56 @@ def compute_vulnerability_weights(
 
     High values when player holds a grenade (1.0), C4 (1.2), knife (0.9), or is reloading (0.85).
     """
-    vuln = np.zeros((steps, num_players), dtype=np.float32)
+    n_steps = max(0, int(steps))
+    n_players = max(0, int(num_players))
+    vuln = np.zeros((n_steps, n_players), dtype=np.float32)
+    if n_steps == 0 or n_players == 0:
+        return vuln
     if weapon_class is not None:
-        vuln = np.where(weapon_class == WEAPON_CLASS_KNIFE, 0.9, vuln)
-        vuln = np.where(weapon_class == WEAPON_CLASS_GRENADE, 1.0, vuln)
-        vuln = np.where(weapon_class == WEAPON_CLASS_C4, 1.2, vuln)
+        wc = np.asarray(weapon_class)
+        if wc.ndim == 2 and wc.shape[0] > 0 and wc.shape[1] > 0:
+            t_lim = min(n_steps, wc.shape[0])
+            p_lim = min(n_players, wc.shape[1])
+            wc_sub = wc[:t_lim, :p_lim]
+            v_sub = vuln[:t_lim, :p_lim]
+            v_sub = np.where(wc_sub == WEAPON_CLASS_KNIFE, 0.9, v_sub)
+            v_sub = np.where(wc_sub == WEAPON_CLASS_GRENADE, 1.0, v_sub)
+            v_sub = np.where(wc_sub == WEAPON_CLASS_C4, 1.2, v_sub)
+            vuln[:t_lim, :p_lim] = v_sub
     if is_reloading is not None:
-        vuln = np.maximum(vuln, np.where(is_reloading, 0.85, 0.0).astype(np.float32))
+        rel = np.asarray(is_reloading, dtype=np.bool_)
+        if rel.ndim == 2 and rel.shape[0] > 0 and rel.shape[1] > 0:
+            t_lim = min(n_steps, rel.shape[0])
+            p_lim = min(n_players, rel.shape[1])
+            rel_w = np.where(rel[:t_lim, :p_lim], 0.85, 0.0).astype(np.float32)
+            vuln[:t_lim, :p_lim] = np.maximum(vuln[:t_lim, :p_lim], rel_w)
     return vuln
+
+
+def _normalize_xyz_per_step(
+    items: list[NDArray[np.float32]] | None,
+    num_steps: int,
+) -> list[NDArray[np.float32]]:
+    """Normalize per-step (S_t, 3) cloud centers to exact length `num_steps` with finite rows."""
+    out: list[NDArray[np.float32]] = []
+    src = items if isinstance(items, list) else []
+    for t in range(num_steps):
+        if t < len(src) and src[t] is not None:
+            arr = np.asarray(src[t], dtype=np.float32)
+            if arr.size == 0:
+                out.append(np.zeros((0, 3), dtype=np.float32))
+            elif arr.ndim == 1 and arr.shape[0] == 3:
+                arr2 = arr.reshape(1, 3)
+                finite = np.all(np.isfinite(arr2), axis=-1)
+                out.append(np.ascontiguousarray(arr2[finite], dtype=np.float32))
+            elif arr.ndim == 2 and arr.shape[1] == 3:
+                finite = np.all(np.isfinite(arr), axis=-1)
+                out.append(np.ascontiguousarray(arr[finite], dtype=np.float32))
+            else:
+                out.append(np.zeros((0, 3), dtype=np.float32))
+        else:
+            out.append(np.zeros((0, 3), dtype=np.float32))
+    return out
 
 
 @dataclass
@@ -136,6 +190,22 @@ class CanonicalRound:
     has_bomb: NDArray[np.bool_] | None = None         # (T, 10) bomb carrier mask
     he_centers: list[NDArray[np.float32]] | None = None  # Length T; active HE smoke-holes (2.5s)
 
+    def __post_init__(self) -> None:
+        self.step_hz = max(1, int(self.step_hz))
+        t_len = self.num_steps
+        self.smoke_centers = _normalize_xyz_per_step(self.smoke_centers, t_len)
+        if self.he_centers is not None:
+            self.he_centers = _normalize_xyz_per_step(self.he_centers, t_len)
+        num_players = int(self.positions.shape[1]) if self.positions.ndim >= 2 else 10
+        seen: set[int] = set()
+        clean_slots: list[int] = []
+        for s in self.cheater_slots:
+            si = int(s)
+            if 0 <= si < num_players and si not in seen:
+                seen.add(si)
+                clean_slots.append(si)
+        self.cheater_slots = tuple(clean_slots)
+
     @property
     def num_steps(self) -> int:
         return int(self.ticks.shape[0])
@@ -154,13 +224,21 @@ def infer_deterministic_footsteps(
     CS2 emits audible running footsteps ONLY when an alive, grounded, non-shift-walking player
     moves above ~135 Hammer units/s (preventing mid-air bhops from emitting false footsteps).
     """
-    horiz_speed = np.hypot(velocities[..., 0], velocities[..., 1])
+    vel = np.asarray(velocities, dtype=np.float32)
+    finite_vel = np.all(np.isfinite(vel), axis=-1)
+    safe_vel = np.where(finite_vel[..., None], vel, 0.0)
+    horiz_speed = np.hypot(safe_vel[..., 0], safe_vel[..., 1])
     on_ground = (
-        grounded
+        np.asarray(grounded, dtype=np.bool_)
         if grounded is not None
-        else (np.abs(velocities[..., 2]) < 25.0)
+        else (np.abs(safe_vel[..., 2]) < 25.0)
     )
+    thresh = float(speed_threshold) if np.isfinite(speed_threshold) else 135.0
     return np.asarray(
-        alive & on_ground & (~is_walking) & (horiz_speed > speed_threshold),
+        np.asarray(alive, dtype=np.bool_)
+        & finite_vel
+        & on_ground
+        & (~np.asarray(is_walking, dtype=np.bool_))
+        & (horiz_speed > thresh),
         dtype=np.bool_,
     )

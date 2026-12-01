@@ -7,7 +7,11 @@ import dataclasses
 import hashlib
 import json
 import os
+import pickle
 import random
+import shutil
+import uuid
+import warnings
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -24,6 +28,12 @@ class CheckpointDigestMismatchError(ValueError):
 
 class ConfigMismatchError(ValueError):
     """Raised when attempting to resume a checkpoint created under a different model config."""
+
+
+def receipt_path_for(checkpoint_path: Path | str) -> Path:
+    """Return the canonical `.receipt.json` sidecar path for a checkpoint file."""
+    dest = Path(checkpoint_path)
+    return dest.with_suffix(dest.suffix + ".receipt.json")
 
 
 def config_sha256(cfg: Any) -> str:
@@ -83,6 +93,67 @@ def restore_rng_state(
             sample_gen.set_state(_as_cpu_byte_tensor(rng_state["sample_gen"]))
 
 
+def _verify_receipt_if_present(dest: Path) -> None:
+    """Verify `.receipt.json` sidecar if present; raise on missing/corrupt digest."""
+    receipt_path = receipt_path_for(dest)
+    if not receipt_path.is_file():
+        return
+    try:
+        raw_text = receipt_path.read_text(encoding="utf-8")
+        receipt = json.loads(raw_text)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CheckpointDigestMismatchError(
+            f"Corrupt or unreadable checkpoint receipt {receipt_path}: {exc}"
+        ) from exc
+
+    if not isinstance(receipt, dict):
+        raise CheckpointDigestMismatchError(
+            f"Malformed checkpoint receipt {receipt_path}: expected JSON object."
+        )
+    expected_sha = receipt.get("sha256")
+    if not isinstance(expected_sha, str) or not expected_sha:
+        raise CheckpointDigestMismatchError(
+            f"Malformed checkpoint receipt {receipt_path}: missing valid 'sha256'."
+        )
+    actual = sha256_file(dest)
+    if actual != expected_sha:
+        raise CheckpointDigestMismatchError(
+            f"SHA-256 mismatch for {dest}: expected {expected_sha}, got {actual}"
+        )
+
+
+def _rotate_backup_checkpoint(primary: Path, backup: Path) -> None:
+    """Atomically copy verified `primary` checkpoint (+ receipt) to `backup` before overwriting."""
+    if not primary.is_file() or primary.resolve() == backup.resolve():
+        return
+    # Never overwrite a healthy backup with an already-corrupted primary checkpoint.
+    try:
+        _verify_receipt_if_present(primary)
+    except CheckpointDigestMismatchError:
+        return
+
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    tmp_bak = backup.with_name(f".{backup.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    try:
+        shutil.copyfile(primary, tmp_bak)
+        replace_with_retry(tmp_bak, backup)
+    except OSError:
+        return
+    finally:
+        if tmp_bak.exists():
+            tmp_bak.unlink(missing_ok=True)
+
+    primary_receipt = receipt_path_for(primary)
+    backup_receipt = receipt_path_for(backup)
+    if primary_receipt.is_file():
+        with contextlib.suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
+            rec = json.loads(primary_receipt.read_text(encoding="utf-8"))
+            if isinstance(rec, dict):
+                rec = dict(rec)
+                rec["checkpoint"] = backup.name
+                atomic_write_json(backup_receipt, rec)
+
+
 def save_atomic_checkpoint(
     checkpoint_path: Path | str,
     *,
@@ -93,13 +164,18 @@ def save_atomic_checkpoint(
     epoch: int,
     metrics: dict[str, float] | None = None,
     sample_gen: torch.Generator | None = None,
+    scaler: Any | None = None,
+    backup_path: Path | str | None = None,
 ) -> Path:
-    """Atomically persist checkpoint payload + SHA-256 receipt sidecar."""
+    """Atomically persist checkpoint payload + SHA-256 receipt sidecar (optional backup ring)."""
     dest = Path(checkpoint_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+    if backup_path is not None:
+        _rotate_backup_checkpoint(dest, Path(backup_path))
 
-    payload = {
+    tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+
+    payload: dict[str, Any] = {
         "model": model.state_dict(),
         "optimizer": optimizer.state_dict(),
         "config_sha256": config_sha256(cfg),
@@ -109,8 +185,15 @@ def save_atomic_checkpoint(
         "rng_state": capture_rng_state(sample_gen=sample_gen),
         "saved_utc": datetime.now(UTC).isoformat(),
     }
+    if scaler is not None:
+        payload["scaler"] = scaler.state_dict()
+
     try:
-        torch.save(payload, tmp)
+        with tmp.open("wb") as f:
+            torch.save(payload, f)
+            f.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(f.fileno())
         replace_with_retry(tmp, dest)
     finally:
         if tmp.exists():
@@ -124,7 +207,7 @@ def save_atomic_checkpoint(
         "epoch": int(epoch),
         "saved_utc": payload["saved_utc"],
     }
-    atomic_write_json(dest.with_suffix(dest.suffix + ".receipt.json"), receipt)
+    atomic_write_json(receipt_path_for(dest), receipt)
     return dest
 
 
@@ -136,19 +219,27 @@ def load_verified_checkpoint(
     cfg: Any | None = None,
     map_location: str | torch.device = "cpu",
     sample_gen: torch.Generator | None = None,
+    scaler: Any | None = None,
 ) -> dict[str, Any]:
-    """Verify SHA-256 receipt & config hash, then restore model, optimizer, and RNG state."""
+    """Verify SHA-256 receipt & config hash, then restore model, optimizer, scaler, and RNG."""
     dest = Path(checkpoint_path)
-    receipt_path = dest.with_suffix(dest.suffix + ".receipt.json")
-    if receipt_path.is_file():
-        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-        actual = sha256_file(dest)
-        if actual != receipt["sha256"]:
-            raise CheckpointDigestMismatchError(
-                f"SHA-256 mismatch for {dest}: expected {receipt['sha256']}, got {actual}"
-            )
+    if not dest.is_file():
+        raise FileNotFoundError(f"Checkpoint file not found: {dest}")
+    _verify_receipt_if_present(dest)
 
-    payload: dict[str, Any] = torch.load(dest, map_location=map_location, weights_only=False)
+    try:
+        loaded: Any = torch.load(dest, map_location=map_location, weights_only=False)
+    except (EOFError, OSError, RuntimeError, pickle.UnpicklingError, ValueError) as exc:
+        raise CheckpointDigestMismatchError(
+            f"Corrupt or truncated checkpoint payload {dest}: {exc}"
+        ) from exc
+
+    if not isinstance(loaded, dict) or "model" not in loaded:
+        raise CheckpointDigestMismatchError(
+            f"Malformed checkpoint payload {dest}: missing 'model' state_dict."
+        )
+    payload: dict[str, Any] = loaded
+
     if cfg is not None and payload.get("config_sha256") != config_sha256(cfg):
         raise ConfigMismatchError("Checkpoint config hash does not match current model config.")
 
@@ -161,6 +252,70 @@ def load_verified_checkpoint(
                 for k, v in list(st.items()):
                     if isinstance(v, torch.Tensor) and v.device != param.device:
                         st[k] = v.to(device=param.device)
-    if "rng_state" in payload:
+    if scaler is not None and "scaler" in payload:
+        scaler.load_state_dict(payload["scaler"])
+    if "rng_state" in payload and isinstance(payload["rng_state"], dict):
         restore_rng_state(payload["rng_state"], sample_gen=sample_gen)
     return payload
+
+
+def load_latest_verified_checkpoint(
+    primary: Path | str,
+    backup: Path | str | None = None,
+    *,
+    model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer | None = None,
+    cfg: Any | None = None,
+    map_location: str | torch.device = "cpu",
+    sample_gen: torch.Generator | None = None,
+    scaler: Any | None = None,
+) -> dict[str, Any]:
+    """Load `primary` checkpoint, falling back automatically to `backup` if `primary` is corrupt."""
+    candidates: list[Path] = [Path(primary)]
+    if backup is not None:
+        bak = Path(backup)
+        if bak != candidates[0]:
+            candidates.append(bak)
+
+    first_err: Exception | None = None
+    for idx, cand in enumerate(candidates):
+        if not cand.is_file():
+            if first_err is None:
+                first_err = FileNotFoundError(f"Checkpoint file not found: {cand}")
+            continue
+        try:
+            payload = load_verified_checkpoint(
+                cand,
+                model=model,
+                optimizer=optimizer,
+                cfg=cfg,
+                map_location=map_location,
+                sample_gen=sample_gen,
+                scaler=scaler,
+            )
+            payload["loaded_from"] = str(cand)
+            return payload
+        except ConfigMismatchError:
+            raise
+        except (
+            CheckpointDigestMismatchError,
+            OSError,
+            EOFError,
+            RuntimeError,
+            ValueError,
+            KeyError,
+            TypeError,
+            pickle.UnpicklingError,
+        ) as exc:
+            if first_err is None or isinstance(first_err, FileNotFoundError):
+                first_err = exc
+            if idx + 1 < len(candidates):
+                warnings.warn(
+                    f"Primary checkpoint {cand} failed verification ({exc}); "
+                    f"falling back to backup {candidates[idx + 1]}.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+
+    assert first_err is not None
+    raise first_err
