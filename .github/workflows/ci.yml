@@ -24,10 +24,12 @@ jobs:
       - name: Build C++20 + OpenMP native engine
         run: python native/build_native.py --force
 
-      - name: Lint, typecheck, and test
+      - name: Lint, typecheck, test, and CLI smoke checks
         run: |
           ruff check src tests scripts native
-          mypy src
+          mypy src scripts
           pytest -v
-          python -m e_audit.cli nav-audit-demo --rounds 10
-          python -m e_audit.cli benchmark-v2 --rounds 10
+          python -m e_audit.cli verify-backend
+          python -m e_audit.cli inspect-presets
+          python -m e_audit.cli validate-config configs/stage0.yaml
+          python -m e_audit.cli synthetic-smoke-audit --rounds 16 --alpha 0.01

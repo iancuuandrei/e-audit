@@ -1,4 +1,4 @@
-"""Command-line interface for Server-Native Counterfactual E-AUDIT."""
+"""Command-line interface for Path A Server-Native E-AUDIT."""
 
 from __future__ import annotations
 
@@ -9,264 +9,300 @@ import time
 from typing import Any
 
 import numpy as np
-import torch
 
-from e_audit.config import MODEL_PRESETS
-from e_audit.data.loaders import (
-    build_synthetic_corridor_arena,
-    simulate_lookaway_dma_radar_round,
-    simulate_round_on_navgraph,
+from e_audit.config import MODEL_PRESETS, EAuditConfig
+from e_audit.data.schema import (
+    VALID_ALIVE,
+    VALID_POS,
+    VALID_TEAM,
+    VALID_VEL,
+    VALID_VIEW,
+    VALID_WEAPON,
+    CanonicalRound,
 )
-from e_audit.eval.epistemic_audit import (
-    fleet_ebh_ban_wave,
-    no_free_advantage_bound,
-    sparse_toggle_mixture_eprocess,
-    vovk_wang_portfolio_eprocess,
+from e_audit.eval.audit import audit_round_path_a
+from e_audit.eval.copula_evalues import (
+    clopper_pearson_upper,
+    contemporaneous_portfolio_eprocess,
+    plain_ebh_ban_wave,
+    sparse_toggle_wealth_trajectories,
 )
-from e_audit.eval.phantom_probes import RandomizedPhantomProbeAuditor
-from e_audit.eval.pipeline import audit_player_round_ecrt
-from e_audit.models.schrodinger_bridge import NavMeshSchrodingerBridge
-from e_audit.models.scorer import NeuralOccludedActionScorer, count_parameters, gro_ecrt_loss
-from e_audit.native.accel import native_available
-from e_audit.optim.muon import build_hybrid_optimizer
-from e_audit.physics.steam_audio import SteamAudioMapModel
+from e_audit.models.action_nuisance import CleanActionNuisanceNet
+from e_audit.models.enemy_world import EnemyWorldNet, count_parameters
+from e_audit.native.accel import native_backend_info
+from e_audit.physics.maps import MapContext, build_grid_map_context
 
 
-def _cmd_inspect_presets(_args: argparse.Namespace) -> None:
-    rows: list[dict[str, Any]] = []
+def build_synthetic_smoke_arena() -> MapContext:
+    """Build a small 16x16 triangulated walled corridor arena strictly for synthetic smoke tests."""
+    walls = np.zeros((16, 16), dtype=np.bool_)
+    walls[8, 1:15] = True  # Solid wall dividing CT (x < 8) and T (x > 8)
+    walls[8, 7] = False  # Narrow doorway
+    return build_grid_map_context(
+        16, 16, spacing_units=128.0, wall_mask=walls, map_name="synthetic_smoke"
+    )
+
+
+def simulate_synthetic_smoke_round(
+    map_ctx: MapContext,
+    *,
+    steps: int = 32,
+    esp_tracking: bool = False,
+    seed: int = 0,
+) -> CanonicalRound:
+    """Generate one clearly labeled synthetic smoke round (clean vs injected occluded tracking)."""
+    rng = np.random.default_rng(seed)
+    n_p = 10
+    ticks = np.arange(steps, dtype=np.int64) * 16 + 1024
+    dt_ticks = np.full(steps, 16, dtype=np.int16)
+    dt_ticks[0] = 0
+    pos = np.zeros((steps, n_p, 3), dtype=np.float32)
+    vel = np.zeros((steps, n_p, 3), dtype=np.float32)
+    yaw = np.zeros((steps, n_p), dtype=np.float32)
+    pitch = np.zeros((steps, n_p), dtype=np.float32)
+    alive = np.ones((steps, n_p), dtype=np.bool_)
+    team = np.zeros((steps, n_p), dtype=np.int8)
+    team[:, :5] = 3  # CT on left side of wall
+    team[:, 5:] = 2  # T on right side of wall
+    valid_bits = np.full(
+        (steps, n_p),
+        VALID_POS | VALID_VIEW | VALID_VEL | VALID_ALIVE | VALID_TEAM | VALID_WEAPON,
+        dtype=np.uint32,
+    )
+    w_cls = np.ones((steps, n_p), dtype=np.int8)  # rifles
+    reloading = np.zeros((steps, n_p), dtype=np.bool_)
+
+    # Place CTs strictly left of wall (-512..-256) and Ts strictly right (+256..+640)
+    for k in range(5):
+        pos[:, k, 0] = -448.0 + 32.0 * (k % 2)
+        pos[:, k, 1] = -512.0 + 256.0 * k
+        pos[:, k, 2] = 0.0
+        # Moving T behind wall
+        y_start = float(rng.uniform(-640.0, 640.0))
+        y_dir = float(rng.choice([-1.0, 1.0]))
+        for t in range(steps):
+            ty = float(np.clip(y_start + y_dir * 28.0 * t + rng.normal(0.0, 18.0), -896.0, 896.0))
+            tx = float(np.clip(384.0 + 64.0 * math.sin(0.2 * t + k), 256.0, 768.0))
+            pos[t, 5 + k] = [tx, ty, 0.0]
+
+    # Player 0 scans cleanly (independent of hidden enemy) or tracks nearest occluded T
+    cur_yaw = float(rng.uniform(-180.0, 180.0))
+    for t in range(steps):
+        if t == 0:
+            yaw[t, 0] = cur_yaw
+        elif esp_tracking:
+            rel = pos[t, 5:, :2] - pos[t, 0, :2]
+            nearest = int(np.argmin(np.hypot(rel[:, 0], rel[:, 1])))
+            target_yaw = math.degrees(math.atan2(float(rel[nearest, 1]), float(rel[nearest, 0])))
+            yaw[t, 0] = float(target_yaw + rng.normal(0.0, 5.0))
+        else:
+            # Independent random clean scans
+            cur_yaw = float(((cur_yaw + rng.normal(0.0, 35.0) + 180.0) % 360.0) - 180.0)
+            yaw[t, 0] = cur_yaw
+        for k in range(1, 5):
+            yaw[t, k] = float(rng.uniform(-180.0, 180.0))
+        for k in range(5, 10):
+            yaw[t, k] = 180.0
+
+    # Inject occasional readiness switches (knife -> rifle) for player 0
+    for t in range(4, steps, 6):
+        w_cls[t - 1, 0] = 3  # knife
+        if esp_tracking:
+            rel = pos[t, 5:, :2] - pos[t, 0, :2]
+            min_d = float(np.min(np.hypot(rel[:, 0], rel[:, 1])))
+            w_cls[t, 0] = 1 if min_d < 900.0 else 3
+        else:
+            w_cls[t, 0] = 1 if float(rng.random()) < 0.5 else 3
+
+    return CanonicalRound(
+        source_dataset="synthetic_smoke",
+        match_id=f"synthetic_smoke_{seed}",
+        round_idx=seed + 1,
+        map_name=map_ctx.map_name,
+        step_hz=4,
+        ticks=ticks,
+        dt_ticks=dt_ticks,
+        positions=pos,
+        velocities=vel,
+        yaws_deg=yaw,
+        pitches_deg=pitch,
+        alive=alive,
+        team_num=team,
+        valid_bits=valid_bits,
+        grounded=np.ones((steps, n_p), dtype=np.bool_),
+        duck_amount=np.zeros((steps, n_p), dtype=np.float32),
+        is_walking=np.zeros((steps, n_p), dtype=np.bool_),
+        is_scoped=np.zeros((steps, n_p), dtype=np.bool_),
+        is_reloading=reloading,
+        weapon_id=np.full((steps, n_p), 7, dtype=np.int32),
+        weapon_class=w_cls,
+        is_silenced=np.zeros((steps, n_p), dtype=np.bool_),
+        firearm_fired=np.zeros((steps, n_p), dtype=np.bool_),
+        button_fire_held=np.zeros((steps, n_p), dtype=np.bool_),
+        footstep_count=np.zeros((steps, n_p), dtype=np.uint8),
+        footstep_source_observed=False,
+        flash_duration_total=np.zeros((steps, n_p), dtype=np.float32),
+        flash_elapsed_sec=np.full((steps, n_p), 99.0, dtype=np.float32),
+        has_bomb=np.zeros((steps, n_p), dtype=np.bool_),
+        health=np.full((steps, n_p), 100, dtype=np.int16),
+        armor=np.full((steps, n_p), 100, dtype=np.int16),
+        equipment_value=np.full((steps, n_p), 4200, dtype=np.int32),
+        bomb_planted=np.zeros(steps, dtype=np.bool_),
+        bomb_site=np.full(steps, -1, dtype=np.int8),
+        bomb_xyz=np.full((steps, 3), np.nan, dtype=np.float32),
+        roster_ids=tuple(f"sim_p{i}" for i in range(n_p)),
+    )
+
+
+def _cmd_verify_backend() -> dict[str, Any]:
+    info: dict[str, Any] = {"native": native_backend_info()}
+    try:
+        import torch
+
+        try:
+            bf16_ok = bool(
+                torch.cuda.is_available()
+                and torch.cuda.is_bf16_supported(including_emulation=False)
+            )
+        except TypeError:
+            bf16_ok = bool(torch.cuda.is_available() and torch.cuda.is_bf16_supported())
+        info["torch"] = {
+            "version": torch.__version__,
+            "cuda_available": bool(torch.cuda.is_available()),
+            "bf16_supported": bf16_ok,
+        }
+    except ImportError:
+        info["torch"] = {"available": False}
+    try:
+        import awpy  # type: ignore[import-not-found]
+
+        info["awpy"] = {"available": True, "version": getattr(awpy, "__version__", "unknown")}
+    except ImportError:
+        info["awpy"] = {"available": False}
+    return info
+
+
+def _cmd_inspect_presets() -> dict[str, Any]:
+    report: dict[str, Any] = {}
     for name, cfg in MODEL_PRESETS.items():
-        model = NeuralOccludedActionScorer(cfg)
-        trainable = count_parameters(model, trainable_only=True)
-        rows.append(
-            {
-                "preset": name,
-                "d_model": cfg.d_model,
-                "n_layers": cfg.n_layers,
-                "n_heads": cfg.n_heads,
-                "num_counterfactuals": cfg.num_counterfactuals,
-                "trainable_params": trainable,
-                "trainable_millions": round(trainable / 1e6, 3),
-            }
-        )
-    print(json.dumps({"native_cpp_loaded": native_available(), "presets": rows}, indent=2))
+        wm = EnemyWorldNet(cfg)
+        am = CleanActionNuisanceNet(cfg)
+        report[name] = {
+            "d_model": cfg.d_model,
+            "n_layers": cfg.n_layers,
+            "gnn_layers": cfg.gnn_layers,
+            "step_hz": cfg.step_hz,
+            "enemy_world_params": count_parameters(wm),
+            "action_nuisance_params": count_parameters(am),
+            "total_params": count_parameters(wm) + count_parameters(am),
+        }
+    return report
 
 
-def _cmd_nav_audit_demo(args: argparse.Namespace) -> None:
-    """Run Server-Native NavMesh Model-X E-CRT on clean vs closet-ESP simulated rounds."""
-    cfg = MODEL_PRESETS["fast_1m"]
-    graph = build_synthetic_corridor_arena()
-    n_rounds = int(args.rounds)
-    if n_rounds <= 0:
-        raise ValueError(f"--rounds must be >= 1, got {n_rounds}")
-
-    # Zero mass on left side of concrete wall for hidden enemy behind wall
-    base_pot = np.zeros((32, graph.num_nodes), dtype=np.float64)
-    base_pot[:, graph.coords[:, 0] <= 100.0] = 8.0
-
-    clean_e: list[float] = []
-    cheat_e: list[float] = []
+def _cmd_synthetic_smoke_audit(rounds: int, alpha: float) -> dict[str, Any]:
+    """Run an explicitly synthetic sanity check (NOT a real CS2 benchmark!)."""
+    cfg = MODEL_PRESETS["tiny"]
+    arena = build_synthetic_smoke_arena()
     t0 = time.perf_counter()
-    for r in range(n_rounds):
-        rnd_c, _ = simulate_round_on_navgraph(graph, steps=32, esp_strength=0.0, seed=100 + r)
-        res_c = audit_player_round_ecrt(
-            rnd_c, graph, cfg, player_slot=0, target_enemy_slot=5, potentials=base_pot, seed=r
+
+    clean_aim, clean_rdy, clean_ecrt = [], [], []
+    esp_aim, esp_rdy, esp_ecrt = [], [], []
+    for r in range(rounds):
+        r_clean = simulate_synthetic_smoke_round(arena, steps=140, esp_tracking=False, seed=100 + r)
+        s_clean, _ = audit_round_path_a(
+            r_clean, arena, cfg, observer_team=3, run_ffbs_ecrt_comparator=False, seed=200 + r
         )
-        clean_e.append(res_c.round_evalue)
+        p0_c = s_clean[0]
+        clean_aim.append(p0_c.copula_aim_evalue)
+        clean_rdy.append(p0_c.copula_readiness_evalue)
+        clean_ecrt.append(p0_c.ecrt_round_evalue)
 
-        # Closet cheater toggles wall-tracking (within ~8 deg) on 40% of rounds
-        esp = 0.85 if (r % 5 < 2) else 0.0
-        rnd_h, _ = simulate_round_on_navgraph(graph, steps=32, esp_strength=esp, seed=500 + r)
-        res_h = audit_player_round_ecrt(
-            rnd_h, graph, cfg, player_slot=0, target_enemy_slot=5, potentials=base_pot, seed=r + 99
+        r_esp = simulate_synthetic_smoke_round(arena, steps=140, esp_tracking=True, seed=500 + r)
+        s_esp, _ = audit_round_path_a(
+            r_esp, arena, cfg, observer_team=3, run_ffbs_ecrt_comparator=False, seed=600 + r
         )
-        cheat_e.append(res_h.round_evalue)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-
-    clean_wealth = float(sparse_toggle_mixture_eprocess(np.array([clean_e]))[0])
-    cheat_wealth = float(sparse_toggle_mixture_eprocess(np.array([cheat_e]))[0])
-    thresh = math.log(1.0 / cfg.alpha_fpr)
-    print(
-        json.dumps(
-            {
-                "native_cpp_loaded": native_available(),
-                "rounds_audited": n_rounds,
-                "ms_per_round": round(elapsed_ms / (2 * n_rounds), 2),
-                "alpha_fpr_target": cfg.alpha_fpr,
-                "log_threshold": round(thresh, 3),
-                "clean_mean_evalue": round(float(np.mean(clean_e)), 4),
-                "clean_max_log_wealth": round(clean_wealth, 4),
-                "clean_flagged": clean_wealth >= thresh,
-                "closet_esp_mean_evalue": round(float(np.mean(cheat_e)), 4),
-                "closet_esp_max_log_wealth": round(cheat_wealth, 4),
-                "closet_esp_flagged": cheat_wealth >= thresh,
-                "no_free_advantage_max_winrate_delta": round(
-                    no_free_advantage_bound(n_rounds, alpha=cfg.alpha_fpr), 4
-                ),
-            },
-            indent=2,
-        )
-    )
-
-
-def _cmd_smoke_train(args: argparse.Namespace) -> None:
-    n_steps = int(args.steps)
-    if n_steps <= 0:
-        raise ValueError(f"--steps must be >= 1, got {n_steps}")
-    cfg = MODEL_PRESETS[args.preset]
-    torch.manual_seed(13)
-    model = NeuralOccludedActionScorer(cfg)
-    opt = build_hybrid_optimizer(model, adam_lr=3e-4)
-
-    history: list[dict[str, float]] = []
-    bsz, steps, m_cf = 8, 24, 16
-    for step in range(n_steps):
-        p_feat = torch.randn(bsz, steps, cfg.player_feat_dim)
-        rel_true = torch.randn(bsz, steps, cfg.rel_enemy_feat_dim) + 0.35
-        rel_cf = torch.randn(bsz, m_cf, steps, cfg.rel_enemy_feat_dim)
-        occ = torch.ones(bsz, steps)
-
-        opt.zero_grad(set_to_none=True)
-        s_true = model(p_feat, rel_true, occ)
-        s_cf = model(
-            p_feat.unsqueeze(1).expand(-1, m_cf, -1, -1).reshape(bsz * m_cf, steps, -1),
-            rel_cf.reshape(bsz * m_cf, steps, -1),
-            occ.unsqueeze(1).expand(-1, m_cf, -1).reshape(bsz * m_cf, steps),
-        ).view(bsz, m_cf)
-        loss = gro_ecrt_loss(s_true, s_cf)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        opt.step()
-        history.append({"step": float(step), "gro_neg_log_e": round(float(loss.item()), 4)})
-    print(json.dumps({"preset": args.preset, "history": history}, indent=2))
-
-
-def _cmd_benchmark_v2(args: argparse.Namespace) -> None:
-    """Run SOTA v2 benchmark: Clean vs Look-Away 2D DMA Radar vs Model-Free Phantom E-Probes."""
-    cfg = MODEL_PRESETS["fast_1m"]
-    graph = build_synthetic_corridor_arena()
-    audio = SteamAudioMapModel.from_navgraph(graph)
-    n_rounds = int(args.rounds)
-    if n_rounds <= 0:
-        raise ValueError(f"--rounds must be >= 1, got {n_rounds}")
-
-    base_pot = np.zeros((32, graph.num_nodes), dtype=np.float64)
-    base_pot[:, graph.coords[:, 0] <= 100.0] = 8.0
-
-    ch_names = ("occluded_aim", "vuln_ttc", "asym_clear", "macro_rot", "steam_audio_portal")
-    clean_ch = np.ones((len(ch_names), n_rounds), dtype=np.float64)
-    dma_ch = np.ones((len(ch_names), n_rounds), dtype=np.float64)
-    probe_clean: list[float] = []
-    probe_dma: list[float] = []
-    auditor = RandomizedPhantomProbeAuditor(hybrid_probe_weight=0.5)
-    bridge = NavMeshSchrodingerBridge(graph, stay_prob=cfg.stay_prob_walk)
-
-    t0 = time.perf_counter()
-    for r in range(n_rounds):
-        rnd_c, _ = simulate_lookaway_dma_radar_round(
-            graph, audio.apsp_dist, steps=32, is_dma_cheater=False, seed=200 + r
-        )
-        res_c = audit_player_round_ecrt(
-            rnd_c, graph, cfg, player_slot=0, target_enemy_slot=5,
-            potentials=base_pot, steam_audio=audio, causal_only=True,
-            use_multimodal_dma=True, seed=r,
-        )
-        rnd_d, _ = simulate_lookaway_dma_radar_round(
-            graph, audio.apsp_dist, steps=32, is_dma_cheater=True, seed=600 + r
-        )
-        res_d = audit_player_round_ecrt(
-            rnd_d, graph, cfg, player_slot=0, target_enemy_slot=5,
-            potentials=base_pot, steam_audio=audio, causal_only=True,
-            use_multimodal_dma=True, seed=r + 99,
-        )
-        for ci, nm in enumerate(ch_names):
-            clean_ch[ci, r] = res_c.channel_evalues.get(nm, 1.0)
-            dma_ch[ci, r] = res_d.channel_evalues.get(nm, 1.0)
-
-        # Model-Free Randomized Occluded Phantom E-Probe check
-        _, pool_xyz, _ = bridge.sample_counterfactual_trajectories(
-            base_pot, num_samples=32, causal_only=True, seed=700 + r
-        )
-        idx_star, phantom_xyz = auditor.select_secret_phantom(pool_xyz, seed=800 + r)
-        occ = np.ones(32, dtype=np.bool_)
-        pr_c = auditor.score_probe_round(
-            rnd_c.positions[:, 0], rnd_c.yaws_deg[:, 0], rnd_c.pitches_deg[:, 0],
-            pool_xyz, occ, idx_star, passive_evalue=res_c.round_evalue,
-        )
-        # Unfiltered memory-ESP player snaps occluded yaw toward the injected phantom!
-        rel = phantom_xyz - rnd_d.positions[:, 0]
-        esp_yaw = np.rad2deg(np.arctan2(rel[:, 1], rel[:, 0])).astype(np.float32)
-        pr_d = auditor.score_probe_round(
-            rnd_d.positions[:, 0], esp_yaw, rnd_d.pitches_deg[:, 0],
-            pool_xyz, occ, idx_star, passive_evalue=res_d.round_evalue,
-        )
-        probe_clean.append(pr_c.probe_evalue)
-        probe_dma.append(pr_d.probe_evalue)
+        p0_e = s_esp[0]
+        esp_aim.append(p0_e.copula_aim_evalue)
+        esp_rdy.append(p0_e.copula_readiness_evalue)
+        esp_ecrt.append(p0_e.ecrt_round_evalue)
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    clean_port = vovk_wang_portfolio_eprocess(clean_ch, channel_names=ch_names)
-    dma_port = vovk_wang_portfolio_eprocess(dma_ch, channel_names=ch_names)
-
-    # Simulate 10,000-account fleet e-BH ban wave (99% clean, 1% DMA cheaters)
-    rng = np.random.default_rng(13)
-    fleet_e = np.concatenate([
-        rng.exponential(1.0, size=9900),
-        np.full(100, math.exp(14.0)),
-    ])
-    flagged, k_star = fleet_ebh_ban_wave(fleet_e, fdr_alpha=1e-3)
-    fp_fleet = int(np.sum(flagged[:9900]))
-    tp_fleet = int(np.sum(flagged[9900:]))
-
-    print(
-        json.dumps(
-            {
-                "native_cpp_loaded": native_available(),
-                "rounds_audited": n_rounds,
-                "ms_per_round_multimodal_causal": round(elapsed_ms / (2 * n_rounds), 2),
-                "clean_portfolio_max_log_wealth": round(
-                    float(clean_port["portfolio_max_log_wealth"]), 4  # type: ignore[arg-type]
-                ),
-                "lookaway_dma_portfolio_max_log_wealth": round(
-                    float(dma_port["portfolio_max_log_wealth"]), 4  # type: ignore[arg-type]
-                ),
-                "lookaway_dma_per_channel_log_wealth": {
-                    k: round(v, 3)
-                    for k, v in dma_port["per_channel_log_wealth"].items()  # type: ignore[union-attr]
-                },
-                "model_free_probe_clean_mean_e": round(float(np.mean(probe_clean)), 4),
-                "model_free_probe_esp_mean_e": round(float(np.mean(probe_dma)), 4),
-                "fleet_ebh_10k_accounts": {"flagged": k_star, "tp": tp_fleet, "fp": fp_fleet},
-            },
-            indent=2,
-        )
+    clean_port = contemporaneous_portfolio_eprocess(
+        np.vstack([clean_aim, clean_rdy]),
+        channel_names=("copula_aim", "copula_readiness"),
     )
+    esp_port = contemporaneous_portfolio_eprocess(
+        np.vstack([esp_aim, esp_rdy]),
+        channel_names=("copula_aim", "copula_readiness"),
+    )
+    _, clean_ecrt_lw, clean_ecrt_term = sparse_toggle_wealth_trajectories(
+        np.asarray([clean_ecrt], dtype=np.float64)
+    )
+    _, esp_ecrt_lw, esp_ecrt_term = sparse_toggle_wealth_trajectories(
+        np.asarray([esp_ecrt], dtype=np.float64)
+    )
+    # Plain e-BH on terminal (never running-max!) portfolio e-values
+    ebh_flags, ebh_k = plain_ebh_ban_wave(
+        np.array(
+            [
+                float(clean_port["portfolio_terminal_evalue"]),
+                float(esp_port["portfolio_terminal_evalue"]),
+            ],
+            dtype=np.float64,
+        ),
+        fdr_alpha=alpha,
+    )
+    thr = math.log(1.0 / alpha)
+    return {
+        "note": "SYNTHETIC SMOKE CHECK ONLY — not a real CS2 empirical benchmark.",
+        "rounds": rounds,
+        "alpha": alpha,
+        "threshold_log_wealth": round(thr, 4),
+        "elapsed_ms_per_round": round(elapsed_ms / max(1, 2 * rounds), 3),
+        "clean_mean_copula_aim_e": round(float(np.mean(clean_aim)), 4),
+        "clean_portfolio_max_log_wealth": round(float(clean_port["portfolio_max_log_wealth"]), 4),
+        "clean_flagged": bool(float(clean_port["portfolio_max_log_wealth"]) >= thr),
+        "esp_mean_copula_aim_e": round(float(np.mean(esp_aim)), 4),
+        "esp_portfolio_max_log_wealth": round(float(esp_port["portfolio_max_log_wealth"]), 4),
+        "esp_flagged": bool(float(esp_port["portfolio_max_log_wealth"]) >= thr),
+        "ecrt_clean_max_log_wealth": round(float(clean_ecrt_lw[0]), 4),
+        "ecrt_esp_max_log_wealth": round(float(esp_ecrt_lw[0]), 4),
+        "plain_ebh_flags_clean_vs_esp": [bool(x) for x in ebh_flags.tolist()],
+        "plain_ebh_rejections": int(ebh_k),
+        "example_clopper_pearson_upper_318_zero_fp": round(clopper_pearson_upper(0, 318), 6),
+        "ecrt_terminal_e": [round(float(clean_ecrt_term[0]), 4), round(float(esp_ecrt_term[0]), 4)],
+    }
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(prog="e-audit", description="Server-Native E-AUDIT CLI")
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="e-audit", description="Path A Server-Native E-AUDIT CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_inspect = sub.add_parser("inspect-presets", help="Inspect server-native scorer presets.")
-    p_inspect.set_defaults(func=_cmd_inspect_presets)
+    sub.add_parser("verify-backend", help="Inspect C++20 native DLL, PyTorch, and awpy versions.")
+    sub.add_parser("inspect-presets", help="Inspect EnemyWorldNet + CleanActionNuisanceNet sizes.")
 
-    p_nav = sub.add_parser("nav-audit-demo", help="Run NavMesh Model-X E-CRT demo.")
-    p_nav.add_argument("--rounds", type=int, default=20)
-    p_nav.set_defaults(func=_cmd_nav_audit_demo)
-
-    p_v2 = sub.add_parser(
-        "benchmark-v2",
-        help="Run 2025-2026 SOTA benchmark (Causal Rabiner, Look-Away DMA, E-Probes, e-BH).",
+    p_smoke = sub.add_parser(
+        "synthetic-smoke-audit",
+        help="Run a fast synthetic smoke audit (clearly labeled non-real sanity check).",
     )
-    p_v2.add_argument("--rounds", type=int, default=20)
-    p_v2.set_defaults(func=_cmd_benchmark_v2)
+    p_smoke.add_argument("--rounds", type=int, default=16)
+    p_smoke.add_argument("--alpha", type=float, default=1e-2)
 
-    p_smoke = sub.add_parser("smoke-train", help="Run GRO E-CRT scorer smoke training.")
-    p_smoke.add_argument("--preset", default="tiny", choices=list(MODEL_PRESETS))
-    p_smoke.add_argument("--steps", type=int, default=3)
-    p_smoke.set_defaults(func=_cmd_smoke_train)
+    p_cfg = sub.add_parser("validate-config", help="Validate a YAML EAuditConfig file.")
+    p_cfg.add_argument("config_path", type=str)
 
-    args = parser.parse_args()
-    args.func(args)
+    args = parser.parse_args(argv)
+    if args.command == "verify-backend":
+        print(json.dumps(_cmd_verify_backend(), indent=2))
+    elif args.command == "inspect-presets":
+        print(json.dumps(_cmd_inspect_presets(), indent=2))
+    elif args.command == "synthetic-smoke-audit":
+        print(json.dumps(_cmd_synthetic_smoke_audit(args.rounds, args.alpha), indent=2))
+    elif args.command == "validate-config":
+        cfg = EAuditConfig.from_yaml(args.config_path)
+        print(json.dumps(cfg.to_dict(), indent=2))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

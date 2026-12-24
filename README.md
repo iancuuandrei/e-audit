@@ -1,102 +1,57 @@
-<div align="center">
+# E-AUDIT (Path A): Server-Native Epistemic Auditing with Doubly Normalized Copula E-Values
 
-# E-AUDIT
+**E-AUDIT** is a server-native, zero-pixel statistical framework for auditing whether a Counter-Strike 2 (CS2) player's decisions correlate with legally occluded enemy states beyond what is explainable by the team's legal visual, acoustic, and public game-state information.
 
-**Server-Native Counterfactual Epistemic Auditing for Covert Wallhack & Side-Channel Detection**
-
-*Zero rendered pixels at runtime. Zero cheat labels needed to train. Exact NavMesh Twisted Reflected Schrödinger Bridges, 5!-PMBM filtering, and Misspecification-Proof Model-X Trajectory E-CRT calibrated on real HLTV pros and VAC-banned CS2 matches.*
-
-[![CI](https://github.com/iancuuandrei/e-audit/actions/workflows/ci.yml/badge.svg)](https://github.com/iancuuandrei/e-audit/actions/workflows/ci.yml)
-[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
-[![PyTorch 2.4+](https://img.shields.io/badge/PyTorch-2.4%2B-EE4C2C?logo=pytorch&logoColor=white)](pyproject.toml)
-[![C++20 + OpenMP](https://img.shields.io/badge/C%2B%2B20-OpenMP-00599C?logo=cplusplus&logoColor=white)](native/e_audit_native.cpp)
-[![License: MIT](https://img.shields.io/badge/License-MIT-2ea44f)](LICENSE)
-
-<p>
-  <a href="docs/MATHEMATICAL_MODEL.md"><strong>Mathematical Model</strong></a> &nbsp;&middot;&nbsp;
-  <a href="docs/ARCHITECTURE_SPEC.md"><strong>Architecture Spec</strong></a> &nbsp;&middot;&nbsp;
-  <a href="docs/DATA_AND_LEAKAGE_CONTRACT.md"><strong>Data &amp; Leakage Contract</strong></a> &nbsp;&middot;&nbsp;
-  <a href="results/README.md"><strong>Benchmarks</strong></a> &nbsp;&middot;&nbsp;
-  <a href="notebooks/00_colab_real_data_e_audit.ipynb"><strong>1-Click Colab Audit</strong></a>
-</p>
-
-</div>
+> **Current Status (Round-2 Hardened — Ready for 7-Map Pilot & Full Training):**
+> Physics, causal timeline, label-blind data loaders, 13-kernel C++20 native engine, graph-wired `EnemyWorldNet` + `CleanActionNuisanceNet`, full-round fixed-budget (`240/64`) Copula E-Values, tamper-verified shard manifests, and domain-separated series-clustered evaluation have passed dual adversarial reviews (`GPT-6.3 Astra` & `Opus 5.6`, including a local GPU pilot on real Mirage `CS-1K` + `CS2CD`). Full multi-map GPU benchmarks on `CounterStrike-Dataset` (`1K`/`10K`) and `CS2CD` will be logged in `results/` after running Stages 1–5.
 
 ---
 
-## Why This Exists
+## Core Path A Architecture
 
-Modern kernel anti-cheats and binary telemetry classifiers face an unsolved bottleneck: **subtle "closet" PCIe DMA radar / wallhack cheaters**. Binary classifiers trained on old public cheats overfit to cheat software quirks, miss private DMA hardware, and hit a **4.1%+ false-positive wall** (e.g., XGuardian) on elite legitimate players—orders of magnitude above the `FPR ≤ 1e-4` threshold required for automated enforcement.
+1. **Triangulated `MapContext` (`awpy 3.7.0`):** Exact 3D polygon fan triangulation + 128-HU XY spatial hash grid + barycentric surface-Z assignment with bounded nearest-edge XY snapping (`24 HU`), eliminating both multi-floor wrong-floor snapping (`de_nuke`, `de_mirage`) and boundary drop-outs. Dual visibility combines direct multi-point eye-to-body `VisibilityChecker` rays with broad-phase `(pvs_any_bits, pvs_frac_u8)` (cached ~45–60 s/map on 32 threads) and refuses X-ray line of sight if PVS is absent.
+2. **Strict Pre-Decision (`<= t - 1`) Causality & Label-Blind Ingestion:** Event-driven live-round FSM trims warmup/freeze/post-round and phantom end-of-match rounds; strictly causal $(t_{k-1}, t_k]$ binning maps 64-Hz logs to 4-Hz macro steps; loaders separate firearm-only `weapon_fire` from held `FIRE` buttons, enforce causal smoke lifetimes ($\ge 1600$-tick horizon, real CS2 smokes ~1,412 ticks), use one unified cadence footstep definition across both `CS-1K/10K` and `CS2CD`, and never inspect `CS2CD` `cheaters` labels when constructing rosters or features.
+3. **Anonymous Listener-Side Acoustics:** Stochastically sampled binary-detected directional/range acoustic cues using geometric PVS wall attenuation (zero invertible `detection_prob` or enemy-slot identity leakage), paired with selective HTTP `206 Partial Content` `0.1K` `.audio.flac` calibration (strictly `split == "train"`).
+4. **Graph-Wired Map-Equivariant Kinematic CRF (`EnemyWorldNet`):** 3-layer directed GNN over 16 unified map-invariant static node features (exact C++20 APSP quantiles + exact BLAS $P^2..P^{32}$ return probabilities at all map sizes) and 8 relative edge features on speed-bounded multihop reachable edges $\mathcal{R}_{\Delta t}(u)$, exact normalized escape mass & restart handling, exact rectangular $S_{N,R}$ permanent role coupling ($\le 120$ permutations), differentiable spatial belief projection + last-seen area embeddings feeding $\hat{q}$, FP32-safe reductions under FP16/BF16 autocast, and optional multi-horizon Server-Native JEPA + SIGReg auxiliary loss.
+5. **Fixed-Budget Doubly Normalized Decision-Level Copula E-Values:** Weighted Sinkhorn double normalization ([Bortolato & Roma, arXiv:2612.10837](https://arxiv.org/abs/2612.10837)) with zero-support row/column enforcement, pairing `EnemyWorldNet` ($\hat{q}$) and `CleanActionNuisanceNet` ($\hat{p}$) over strictly $\mathcal{F}_{t-}$-eligible prospective decisions (`<= t - 1` cutoff, zero audited yaw in legal observation inputs):
+   - **Channel 0 (World-Frame Aim Compass):** 12 contiguous $30^\circ$ world-frame aim sectors vs nearest $\mathcal{F}_{t-}$-occluded enemy bearing sector — detects BOTH sustained locked-on wallhack tracking (0–1° noise) AND snap glances without `HOLD` blindspots or current-action selection bias.
+   - **Channel 1 (Readiness Transition):** strictly pre-vulnerable steps (valid weapon observation at $t-1$) switching knife/utility/reload $\to$ ready firearm vs occluded enemy proximity bins.
+   - Within-round decisions aggregate via **full-round fixed ex-ante opportunity budgets** (`aim_decision_budget=240` covering 60 s at 4 Hz, `readiness_decision_budget=64`) and fixed ex-ante channel weights (`0.85 / 0.15`), preventing late-round tracking blind spots while keeping eval-only statistical knobs decoupled from trained checkpoint hashes (`model_config_dict()`).
+   - Across rounds, all 10 accounts are tracked across halftime swaps by stable `(match_id, account_id)`. Split-conformal calibration and Clopper–Pearson clean FPR bounds are computed **strictly within domain** (`pro` vs `mm`) and clustered by independent units (`series_id` for `pro`, `match_id` for `mm`), reporting both `max_log_wealth` and match-length-invariant `mean_round_e` plus per-account AUROC and calibrated TPR@FPR.
 
-`e-audit` **throws away binary cheat classification completely** and operates **100% server-native on `.dem` / tick telemetry** (zero pixels rendered at runtime):
+---
 
-1. **Offline-Calibrated Physical Sensor Envelope & Steam Audio Mirror (`src/e_audit/physics/{sensor_envelope,steam_audio,navmesh}.py`):** O(1) Dual-Bitset PVS wall occlusion, 3D eye-height frustum (`64.09 - 18*duck`), HE-grenade-carved volumetric smoke, exact Valve `item_def_idx` silenced gunfire (`1,200 HU` M4A1-S/USP-S), and a zero-audio mirror of Valve's open-source Steam Audio `IPLPathEffect` separating **diffraction portal aiming** (clean pros) from **through-wall tracking** (wallhackers).
-2. **Rabiner Linear-Domain NavMesh Schrödinger Bridge, 5V Kinetic CTMC & Joint-5 Strategy Mixture (`src/e_audit/models/schrodinger_bridge.py`, `native/e_audit_native.cpp`):** Runs barrier-free Rabiner scaled Forward–Backward OR **collider-free Causal Forward Filtering** (`1.13–1.70 ms/round` on a 2,025-node CS2 NavMesh — **640×–963× faster than Python**), plus non-reversible `5V` Jensen-uniformized kinetic CTMCs (`GSBoG` / `ScooBDoob` 2025–2026), Tier-1 Latent Tactical-Strategy Joint-5 counterfactuals (`Orland` 2025 / `EntangledSBM` 2026), and Dirichlet-smoothed `CounterStrike-1K` meta-priors.
-3. **Exact 5!-Enumerated Rao-Blackwellized PMBM (`src/e_audit/models/pmbm.py`, C++20 `e_audit_pmbm_exact5`):** Because CS2 has at most 5 alive enemies (`5! = 120`), exact multi-target identity association runs in **0.49 ms per 1,000 steps (238× faster than Python)** while marginalizing `{still, walk, run}` so silence carries exact Bayesian evidence.
-4. **2025–2026 E-Value Auditing Suite & Model-Free Phantom E-Probes (`src/e_audit/eval/{epistemic_audit,phantom_probes}.py`):**
-   - **Doubly-Robust Residualized dCRT** (`Niu et al.` + `Reyero-Lobo 2026`), **Two-Sided Bidirectional E-CRT** (defeating look-away anti-alignment), and **Sequential Adaptive Betting** (`arXiv:2606.18993`).
-   - **Multi-Modal 2D DMA-Radar Portfolio (Vovk–Wang / Ramdas & Wang 2025):** Fuses occluded aim, geodesic Time-to-Contact vulnerability (`S_vuln` — catching disciplined DMA radar users who *never* aim through walls!), asymmetric counter-strafe clearing (`S_clear`), macro bombsite rotation (`S_rot`), and Steam Audio portal contrast under global Ville `FPR ≤ 1e-4`.
-   - **Match-Level Block Averaging + Fleet-Wide Stopped `e-BH` / `e-Closure` (`arXiv:2502.08539`, `arXiv:2509.02517`):** Preserves validity under within-match opponent habits/comms and guarantees fleet-wide FDR control across synchronized ban waves.
-   - **100% Model-Free Randomized Occluded Phantom E-Probes:** Bridges passive `E-AUDIT` with active server deception (zero client suppression flag behind solid walls; exact model-free `E[E_probe | H₀] = 1` catching unfiltered DMA in 1–3 rounds!).
-
-$$
-\Delta U_{\mathcal{G}} \le \sqrt{\frac{H_{\text{eff}}\,\log(1/\alpha)}{2 R}} \xrightarrow{R \to \infty} 0
-$$
-
-## Architecture
-
-```mermaid
-flowchart LR
-    A["Server Tick Telemetry<br/>(CS-1K Parquets / CS2CD / .dem)"] --> B["Team-Union Physical<br/>Sensor Envelope (LoS + Smoke + Sound)"]
-    B --> C["C++20 Sparse NavMesh<br/>Twisted Reflected SB + 5!-PMBM"]
-    C --> D["M=64 Counterfactual<br/>Hidden Enemy Trajectories"]
-    D --> E["Occluded-Only Scorer<br/>(Zero-Param Geom / 1M GRO Net)"]
-    E --> F["Model-X Trajectory E-CRT<br/>+ Sparse-Toggle E-Process (FPR <= 1e-4)"]
-    F --> G["Forensic Minimap Bundle<br/>& No-Free-Advantage Curve"]
-```
-
-## Real-Data Evaluation Pillars (No 1.5 TB Video Download)
-
-- **Clean H₀ Tier-1 Pro Ceiling (`ArnieRamesh/CounterStrike-Dataset`):** Standalone Parquets (`~28 MB/match`; all 318 HLTV pro matches of `1K` = `~8.8 GB`) proving `0.00%` FPR on real LAN pros.
-- **Real VAC-Banned H₁ Evaluation (`CS2CD/CS2CD.Counter-Strike_2_Cheat_Detection`, CC-BY-4.0):** 317 real CS2 matches with manually verified VAC-banned cheaters (`with_cheater_present/*.parquet` + `.json`), sharing exact `demoparser2` + `awpy.NavMesh` geometry.
-
-## Native C++20 + OpenMP Acceleration
-
-All 16 core hot paths run in a zero-dependency C++20 + OpenMP library (`native/e_audit_native.cpp`, compiles in ~2 s with automatic NumPy fallback). Verified live on a realistic 2,025-node CS2-scale NavMesh (`T = 64` steps, `M = 64` counterfactuals) and 10,000-match sequential sweeps:
-
-| Kernel (`native/e_audit_native.cpp`) | Workload | Python / NumPy | C++20 + OpenMP | Speedup |
-| :--- | :--- | ---: | ---: | ---: |
-| `e_audit_sb_rabiner_sample_round` (Causal) | Collider-free Causal Filter + `M=64` paths (`V=2,025`) | 1,088.73 ms | **1.13 ms** | **963.5×** |
-| `e_audit_sb_rabiner_sample_round` (Smooth) | Rabiner Scaled Bridge + `M=64` paths (`V=2,025`, `1.8e-16` parity) | 1,088.73 ms | **1.70 ms** | **640.4×** |
-| `e_audit_cusum_batch` | 10,000 matches × 64 steps | 75.16 ms | **0.29 ms** | **260.9×** |
-| `e_audit_pmbm_exact5` | Exact `5! = 120` PMBM marginals (1,000 steps) | 117.73 ms | **0.49 ms** | **238.4×** |
-| `e_audit_team_potentials_round` | Full round (`T=64`, `V=2,025`, 5 teammates + smokes + sound) | 49.64 ms | **0.73 ms** | **68.3×** |
-| `e_audit_nearest_nodes` | 640 3D queries × 2,025 NavMesh nodes | 14.23 ms | **0.32 ms** | **44.8×** |
-| `e_audit_nav_build_transitions` | Column-stochastic CSR + transpose build (`V=2,025`) | 19.46 ms | **0.75 ms** | **26.1×** |
-| `e_audit_mixture_and_esr` | Sparse-Toggle Mixture + e-SR (10,000 matches × 30 rounds) | 27.87 ms | **7.21 ms** | **3.9×** |
-
-## Installation & Verification
+## Quick Start
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
-pip install -e ".[dev]"            # Add `data` extra for awpy + Hugging Face Parquets
-
-# Compile zero-dependency 16-kernel C++20 + OpenMP native engine (~2s)
+pip install -e ".[data,dev]"
 python native/build_native.py --force
 
-# Run lint, strict static typechecking, and full physics/math test suite
+# Verification gates
 ruff check src tests scripts native
 mypy src
 pytest -v
 
-# Run presets, Wallhack demo, 2025-2026 SOTA Look-Away DMA + Phantom E-Probe + e-BH benchmark, and GRO smoke train
-python -m e_audit.cli inspect-presets
-python -m e_audit.cli nav-audit-demo --rounds 25
-python -m e_audit.cli benchmark-v2 --rounds 25
-python -m e_audit.cli smoke-train --preset tiny --steps 3
+# CLI diagnostics & synthetic smoke check (explicitly non-real sanity check)
+e-audit verify-backend
+e-audit inspect-presets
+e-audit validate-config configs/stage0.yaml
+e-audit synthetic-smoke-audit --rounds 16 --alpha 0.01
 ```
 
-## License
+---
 
-Code and mathematical formulations are released under the [MIT License](LICENSE). `CounterStrike-Dataset` is licensed under CC BY-NC 4.0 (non-commercial research only), `CS2CD` under CC BY 4.0, and Counter-Strike 2 assets remain Valve Corporation's property.
+## Repository Layout
+
+| Path | Role |
+| :--- | :--- |
+| [src/e_audit/physics/](src/e_audit/physics/) | Triangulated `MapContext` (`awpy 3.7.0`), dual visibility & smoke/HE occlusion, listener-side `AcousticObservationModel` & HTTP 206 FLAC range-fetcher |
+| [src/e_audit/data/](src/e_audit/data/) | Canonical schema, causal live-round FSM & binning, label-blind `CS-1K`/`CS2CD` loaders, HLTV series-disjoint splits, strictly pre-decision `SeparatedRoundViews` shards |
+| [src/e_audit/models/](src/e_audit/models/) | Graph-wired Map-Equivariant `EnemyWorldNet` (normalized rectangular $S_{N,R}$ permanent CRF + multi-horizon JEPA/SIGReg) & `CleanActionNuisanceNet` |
+| [src/e_audit/baselines/](src/e_audit/baselines/) | Zero-GPU `GraphFeynmanKacSmoother` (Rabiner FFBS with log-domain underflow fallback + centered additive $E_\infty$) & `EmpiricalTrajectoryBank` |
+| [src/e_audit/eval/](src/e_audit/eval/) | Fixed-budget Doubly Normalized Copula E-Values, Bartlett-PSD Temporal GCM, FP64 Model-X E-CRT, Contemporaneous Portfolio, Marginal-Valid Match E-Value, test-only plain `e-BH`, split-conformal & Clopper–Pearson bounds, 3D forensic visualizer |
+| [src/e_audit/experimental/](src/e_audit/experimental/) | Quarantined research/live-server modules (`Exact5PMBMFilter`, `KineticNavBridge5V`, `HybridNorMuonAdamW`, `RandomizedPhantomProbeAuditor`) — lazy-imported only on explicit request |
+| [native/e_audit_native.cpp](native/e_audit_native.cpp) | 13-kernel C++20 + OpenMP engine (`-Wall -Wextra -Wpedantic`) with counter-based SplitMix64 RNG |
+| [scripts/](scripts/) | `prepare_shards.py`, `calibrate_audio.py`, `train_world_model.py`, `evaluate_audit.py` |
+| [notebooks/](notebooks/) | `00_prepare_and_calibrate.ipynb`, `01_train_and_eval_path_a.ipynb` (Colab-ready, Secrets-safe, fail-closed real-data guards) |
+| [docs/](docs/) | [MATHEMATICAL_MODEL.md](docs/MATHEMATICAL_MODEL.md), [ARCHITECTURE_SPEC.md](docs/ARCHITECTURE_SPEC.md), [DATA_AND_LEAKAGE_CONTRACT.md](docs/DATA_AND_LEAKAGE_CONTRACT.md) |

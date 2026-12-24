@@ -80,16 +80,8 @@ def retry_with_backoff(
     Never catches `KeyboardInterrupt` or `SystemExit`.
     """
     attempts = max(1, int(max_attempts))
-    base_delay = (
-        max(0.0, float(base_delay_sec))
-        if math.isfinite(base_delay_sec)
-        else 1.0
-    )
-    jitter_frac = (
-        min(1.0, max(0.0, float(jitter)))
-        if math.isfinite(jitter)
-        else 0.0
-    )
+    base_delay = max(0.0, float(base_delay_sec)) if math.isfinite(base_delay_sec) else 1.0
+    jitter_frac = min(1.0, max(0.0, float(jitter))) if math.isfinite(jitter) else 0.0
 
     last_err: Exception | None = None
     for attempt in range(attempts):

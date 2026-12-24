@@ -1,0 +1,26 @@
+# Stage 0 / Path A Default Experiment Configuration (zero dead fields)
+experiment: e_audit_path_a_v3
+preset: base_6m
+seed: 42
+
+overrides:
+  tick_rate: 64
+  step_hz: 4
+  smoke_radius_units: 144.0
+  smoke_max_duration_ticks: 1600
+  stay_prob: 0.35
+  surface_snap_radius_units: 24.0
+  num_counterfactuals: 64
+  num_tactical_plans: 4
+  num_roles: 5
+  num_action_bins: 12
+  alpha_fpr: 0.05
+  default_bet_lambda: 0.5
+  aim_decision_budget: 240
+  readiness_decision_budget: 64
+  channel_aim_weight: 0.85
+  jepa_aux_weight: 0.0
+  sigreg_weight: 0.0
+  held_out_map: de_nuke
+  quarantined_series_ids:
+    - "2399376"

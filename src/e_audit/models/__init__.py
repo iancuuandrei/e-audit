@@ -1,21 +1,43 @@
-"""Server-native E-AUDIT models: NavMesh Schrodinger Bridge, Exact 5!-PMBM, & Occluded Scorers."""
+"""Map-Equivariant `EnemyWorldNet` & `CleanActionNuisanceNet` models."""
 
-from e_audit.models.pmbm import MODE_EMITS_FOOTSTEP, MODE_NAMES, Exact5PMBMFilter
-from e_audit.models.schrodinger_bridge import NavMeshSchrodingerBridge
-from e_audit.models.scorer import (
-    NeuralOccludedActionScorer,
+from e_audit.models.action_nuisance import (
+    CleanActionNuisanceNet,
+    blend_hierarchical_domain_prior,
+    build_aim_innovation_interaction_matrix,
+    build_diagonal_interaction_matrix,
+    build_readiness_interaction_matrix,
+)
+from e_audit.models.enemy_world import (
+    ACOUSTIC_CUE_DIM,
+    PUBLIC_FEAT_DIM,
+    READINESS_DIST_BINS,
+    STATIC_EDGE_FEAT_DIM,
+    STATIC_NODE_FEAT_DIM,
+    TEAM_FEAT_DIM,
+    EnemyWorldNet,
+    MapEquivariantGraphEncoder,
+    SinusoidalTimeEncoding,
     count_parameters,
-    gro_ecrt_loss,
-    occluded_crosshair_alignment_score,
+    log_matrix_permanent,
+    sigreg_loss,
 )
 
 __all__ = [
-    "Exact5PMBMFilter",
-    "MODE_EMITS_FOOTSTEP",
-    "MODE_NAMES",
-    "NavMeshSchrodingerBridge",
-    "NeuralOccludedActionScorer",
+    "ACOUSTIC_CUE_DIM",
+    "PUBLIC_FEAT_DIM",
+    "READINESS_DIST_BINS",
+    "STATIC_EDGE_FEAT_DIM",
+    "STATIC_NODE_FEAT_DIM",
+    "TEAM_FEAT_DIM",
+    "CleanActionNuisanceNet",
+    "EnemyWorldNet",
+    "MapEquivariantGraphEncoder",
+    "SinusoidalTimeEncoding",
+    "blend_hierarchical_domain_prior",
+    "build_aim_innovation_interaction_matrix",
+    "build_diagonal_interaction_matrix",
+    "build_readiness_interaction_matrix",
     "count_parameters",
-    "gro_ecrt_loss",
-    "occluded_crosshair_alignment_score",
+    "log_matrix_permanent",
+    "sigreg_loss",
 ]

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "e-audit"
-version = "0.1.0"
-description = "E-AUDIT: Server-Native Counterfactual Epistemic Auditing for Covert Wallhack & Side-Channel Detection"
+version = "0.3.0"
+description = "Path A Server-Native E-AUDIT: Doubly Normalized Copula E-Values & Map-Equivariant Kinematic Graph CRF"
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "Andrei Iancu" }]
@@ -23,10 +23,12 @@ Issues = "https://github.com/iancuuandrei/e-audit/issues"
 
 [project.optional-dependencies]
 data = [
-    "awpy>=2.0",
+    "awpy>=3.0",
+    "polars>=1.0",
     "huggingface-hub>=0.25",
     "pandas>=2.2",
     "pyarrow>=16.0",
+    "soundfile>=0.12",
 ]
 colab = [
     "matplotlib>=3.9",
@@ -38,6 +40,8 @@ dev = [
     "ruff>=0.8",
     "mypy>=1.13",
     "types-PyYAML>=6.0",
+    "pandas>=2.2",
+    "pyarrow>=16.0",
 ]
 
 [project.scripts]

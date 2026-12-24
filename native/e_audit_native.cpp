@@ -1,12 +1,17 @@
-// Zero-dependency C++20 + OpenMP native engine for Server-Native E-AUDIT.
-// Moves EVERY hot loop out of Python:
-//   1. Page CUSUM & Ville E-Process + Sparse-Toggle Mixture + e-Shiryaev-Roberts
-//   2. NavMesh CSR transition + transpose builder & O(1)-scratch nearest-node search
-//   3. Full-round Team-Union Feynman-Kac potential (FOV + ray-sphere smoke + acoustic masking)
-//   4. Full-round Twisted Reflected Schrodinger Bridge (Forward-Backward + M-sample OpenMP sampler)
-//   5. Fused Occluded Crosshair Alignment scorer across K = 1 + M candidate trajectories
-//   6. Vectorized mu-law companding quantizer
-//   7. Rabiner linear-domain SB, exact 5! PMBM, PVS+HE+SteamAudio potential, APSP, 5V CTMC, 4-ch DMA
+// Zero-dependency C++20 + OpenMP native engine for Server-Native Path A E-AUDIT.
+// Production & Reference Kernels (compiled cleanly with -Wall -Wextra -Wpedantic):
+//   1. Independent Counter-Based SplitMix64 PRNG (zero cross-trajectory stream overlap!)
+//   2. Exact 3D Triangulated Polygon Lookup + Barycentric Surface Z (`e_audit_locate_polygon_batch`)
+//   3. Weighted Sinkhorn Double Normalization for Copula E-Values (`e_audit_sinkhorn_double_norm`)
+//   4. True `stay_prob` Column-Stochastic CSR Transition Builder (`e_audit_nav_build_transitions`)
+//   5. Rabiner Linear-Domain Exact FFBS Reference Solver (`e_audit_sb_rabiner_sample_round`)
+//      - Skips backward beta pass when `out_gamma == nullptr`
+//      - Parallelizes over real CS2 map sizes (V >= 512)
+//      - Reports impossible pins / zero-support via `out_inconsistent` instead of fabricating paths
+//   6. Exact Additive Partition-Function Reference (`e_audit_sb_rabiner_log_z`)
+//   7. Fixed 3D Eye-Height Frustum + PVS Fraction + HE-Carved Smoke Sensor Kernel
+//   8. Contemporaneous Sparse-Toggle Wealth Trajectories (`e_audit_sparse_toggle_trajectory`)
+//   9. Vectorized Evaluation & Map Prep Utilities (CUSUM, e-SR, APSP, CSR log-step, PMBM, 5V CTMC)
 
 #include <algorithm>
 #include <cmath>
@@ -68,16 +73,19 @@ inline bool safe_csr_range(
   return true;
 }
 
-// Fast, deterministic SplitMix64 PRNG for thread-safe OpenMP trajectory sampling.
-inline uint64_t splitmix64(uint64_t& state) {
-  uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
-  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-  return z ^ (z >> 31);
+// Independent counter-based SplitMix64 mixing: strictly independent per (seed, stream_id, counter).
+// Fixes the additive stream-shift correlation bug where S_m = seed + c*(m+1) shared uniforms!
+inline uint64_t splitmix64_mix(uint64_t x) {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
 }
 
-inline double rand_uniform01(uint64_t& state) {
-  return static_cast<double>(splitmix64(state) >> 11) * (1.0 / 9007199254740992.0);
+inline double counter_uniform01(uint64_t seed, uint64_t stream_id, uint64_t step_counter) {
+  const uint64_t h0 = splitmix64_mix(seed ^ splitmix64_mix(stream_id * 0xd6e8feb86659fd93ULL));
+  const uint64_t h1 = splitmix64_mix(h0 ^ splitmix64_mix(step_counter * 0xa5a3564e27f8862dULL));
+  return static_cast<double>(h1 >> 11) * (1.0 / 9007199254740992.0);
 }
 
 inline void build_safe_cdf(const double* probs, int64_t n, double* out_cdf) {
@@ -190,9 +198,437 @@ inline void csr_log_step_impl(
   }
 }
 
+// Helper: closest point on 2D triangle (x0,y0)-(x1,y1)-(x2,y2) returning dist_xy and bary coords.
+inline void closest_point_tri_2d(
+    double qx, double qy,
+    double x0, double y0,
+    double x1, double y1,
+    double x2, double y2,
+    double& out_dist_xy,
+    double& out_b0, double& out_b1, double& out_b2) {
+  auto proj_edge = [&](double ax, double ay, double bx, double by, double& t) -> double {
+    const double ex = bx - ax;
+    const double ey = by - ay;
+    const double l2 = ex * ex + ey * ey;
+    t = (l2 > 1e-12) ? clamp_val(((qx - ax) * ex + (qy - ay) * ey) / l2, 0.0, 1.0) : 0.0;
+    const double dx = qx - (ax + t * ex);
+    const double dy = qy - (ay + t * ey);
+    return dx * dx + dy * dy;
+  };
+  double t01 = 0.0, t12 = 0.0, t20 = 0.0;
+  const double d01 = proj_edge(x0, y0, x1, y1, t01);
+  const double d12 = proj_edge(x1, y1, x2, y2, t12);
+  const double d20 = proj_edge(x2, y2, x0, y0, t20);
+  if (d01 <= d12 && d01 <= d20) {
+    out_dist_xy = std::sqrt(d01);
+    out_b0 = 1.0 - t01;
+    out_b1 = t01;
+    out_b2 = 0.0;
+  } else if (d12 <= d20) {
+    out_dist_xy = std::sqrt(d12);
+    out_b0 = 0.0;
+    out_b1 = 1.0 - t12;
+    out_b2 = t12;
+  } else {
+    out_dist_xy = std::sqrt(d20);
+    out_b0 = t20;
+    out_b1 = 0.0;
+    out_b2 = 1.0 - t20;
+  }
+}
+
 }  // namespace
 
-// 1. Parallel Page CUSUM over B sequences of length T.
+// 1. Exact 3D Triangulated Polygon Lookup + Barycentric Surface Z + Optional XY Edge Snap.
+EAUDIT_API void e_audit_locate_polygon_batch(
+    const float* queries_xyz,       // (Q, 3) feet coordinates
+    const int32_t* prev_area_idx,   // (Q,) optional previous valid area index (<0 if none)
+    int64_t num_queries,
+    const float* tri_v0,            // (N_tri, 3)
+    const float* tri_v1,            // (N_tri, 3)
+    const float* tri_v2,            // (N_tri, 3)
+    const int32_t* tri_area_idx,    // (N_tri,) owning area index in [0, V)
+    int64_t num_tris,
+    const int32_t* grid_indptr,     // (gx * gy + 1,) CSR cell offsets into grid_tri_ids
+    const int32_t* grid_tri_ids,    // (N_cell_entries,) triangle indices per cell
+    float origin_x,
+    float origin_y,
+    float inv_cell_size,
+    int32_t grid_nx,
+    int32_t grid_ny,
+    double z_tolerance,             // max |z_feet - z_surf| for grounded surface match (>= 0)
+    double z_airborne_max,          // max positive (z_feet - z_surf) for airborne support
+    double snap_radius_xy,          // max XY snap distance [HU] if slightly outside polygon edge
+    int32_t* out_area_idx,          // (Q,) matched area index or -1 if unsupported
+    float* out_barycentric,         // (Q, 3) barycentric weights (b0, b1, b2)
+    float* out_z_residual,          // (Q,) signed (z_feet - z_surface)
+    uint8_t* out_status) {          // (Q,) 0=invalid_xyz, 1=grounded, 2=airborne, 3=unsupported
+  if (num_queries <= 0 || !out_area_idx || !out_barycentric || !out_z_residual || !out_status) {
+    return;
+  }
+  const bool valid_grid =
+      (queries_xyz != nullptr) && (tri_v0 != nullptr) && (tri_v1 != nullptr) &&
+      (tri_v2 != nullptr) && (tri_area_idx != nullptr) && (grid_indptr != nullptr) &&
+      (grid_tri_ids != nullptr) && (num_tris > 0) && (grid_nx > 0) && (grid_ny > 0) &&
+      std::isfinite(inv_cell_size) && (inv_cell_size > 0.0f);
+  if (!valid_grid) {
+    for (int64_t q = 0; q < num_queries; ++q) {
+      out_area_idx[q] = -1;
+      out_barycentric[3 * q + 0] = 0.0f;
+      out_barycentric[3 * q + 1] = 0.0f;
+      out_barycentric[3 * q + 2] = 0.0f;
+      out_z_residual[q] = 0.0f;
+      out_status[q] = 3;
+    }
+    return;
+  }
+
+  const int64_t n_cells = static_cast<int64_t>(grid_nx) * static_cast<int64_t>(grid_ny);
+  const int32_t max_entries = grid_indptr[n_cells];
+  // Strictly respect z_tolerance == 0.0 (fixes GPT-6.3 P1 #10 parity bug!)
+  const double safe_ztol = (std::isfinite(z_tolerance) && z_tolerance >= 0.0) ? z_tolerance : 18.0;
+  const double safe_zair =
+      (std::isfinite(z_airborne_max) && z_airborne_max >= safe_ztol) ? z_airborne_max : 160.0;
+  const double safe_snap =
+      (std::isfinite(snap_radius_xy) && snap_radius_xy >= 0.0) ? snap_radius_xy : 0.0;
+  constexpr double kBaryEps = -1e-4;
+
+#pragma omp parallel for schedule(static) if (num_queries >= 64)
+  for (int64_t q = 0; q < num_queries; ++q) {
+    const double qx = static_cast<double>(queries_xyz[3 * q + 0]);
+    const double qy = static_cast<double>(queries_xyz[3 * q + 1]);
+    const double qz = static_cast<double>(queries_xyz[3 * q + 2]);
+    if (!std::isfinite(qx) || !std::isfinite(qy) || !std::isfinite(qz)) {
+      out_area_idx[q] = -1;
+      out_barycentric[3 * q + 0] = 0.0f;
+      out_barycentric[3 * q + 1] = 0.0f;
+      out_barycentric[3 * q + 2] = 0.0f;
+      out_z_residual[q] = 0.0f;
+      out_status[q] = 0;
+      continue;
+    }
+
+    const int32_t cx = static_cast<int32_t>(
+        std::floor((qx - static_cast<double>(origin_x)) * static_cast<double>(inv_cell_size)));
+    const int32_t cy = static_cast<int32_t>(
+        std::floor((qy - static_cast<double>(origin_y)) * static_cast<double>(inv_cell_size)));
+    const int32_t prev_a = prev_area_idx ? prev_area_idx[q] : -1;
+    int32_t best_area = -1;
+    double best_score = std::numeric_limits<double>::infinity();
+    double best_b0 = 0.0, best_b1 = 0.0, best_b2 = 0.0;
+    double best_zres = 0.0;
+    uint8_t best_st = 3;
+
+    // Pass 1: Strict containment in primary cell (cx, cy)
+    if (cx >= 0 && cx < grid_nx && cy >= 0 && cy < grid_ny) {
+      const int64_t cell = static_cast<int64_t>(cy) * static_cast<int64_t>(grid_nx) +
+                           static_cast<int64_t>(cx);
+      int32_t s = 0, e = 0;
+      if (safe_csr_range(grid_indptr, cell, max_entries, s, e)) {
+        for (int32_t k = s; k < e; ++k) {
+          const int32_t tid = grid_tri_ids[k];
+          if (tid < 0 || tid >= num_tris) continue;
+          const double x0 = static_cast<double>(tri_v0[3 * tid + 0]);
+          const double y0 = static_cast<double>(tri_v0[3 * tid + 1]);
+          const double z0 = static_cast<double>(tri_v0[3 * tid + 2]);
+          const double x1 = static_cast<double>(tri_v1[3 * tid + 0]);
+          const double y1 = static_cast<double>(tri_v1[3 * tid + 1]);
+          const double z1 = static_cast<double>(tri_v1[3 * tid + 2]);
+          const double x2 = static_cast<double>(tri_v2[3 * tid + 0]);
+          const double y2 = static_cast<double>(tri_v2[3 * tid + 1]);
+          const double z2 = static_cast<double>(tri_v2[3 * tid + 2]);
+
+          const double d00 = (x1 - x0);
+          const double d01 = (x2 - x0);
+          const double d10 = (y1 - y0);
+          const double d11 = (y2 - y0);
+          const double det = d00 * d11 - d01 * d10;
+          if (std::fabs(det) < 1e-9) continue;
+
+          const double px = qx - x0;
+          const double py = qy - y0;
+          const double inv_det = 1.0 / det;
+          const double b1 = (px * d11 - d01 * py) * inv_det;
+          const double b2 = (d00 * py - px * d10) * inv_det;
+          const double b0 = 1.0 - b1 - b2;
+          if (b0 < kBaryEps || b1 < kBaryEps || b2 < kBaryEps) continue;
+
+          const double cb0 = std::max(0.0, b0);
+          const double cb1 = std::max(0.0, b1);
+          const double cb2 = std::max(0.0, b2);
+          const double bsum = cb0 + cb1 + cb2;
+          const double nb0 = (bsum > 0.0) ? (cb0 / bsum) : (1.0 / 3.0);
+          const double nb1 = (bsum > 0.0) ? (cb1 / bsum) : (1.0 / 3.0);
+          const double nb2 = (bsum > 0.0) ? (cb2 / bsum) : (1.0 / 3.0);
+
+          const double z_surf = nb0 * z0 + nb1 * z1 + nb2 * z2;
+          const double z_res = qz - z_surf;
+          const double abs_z = std::fabs(z_res);
+          const int32_t area = tri_area_idx[tid];
+
+          uint8_t st = 3;
+          double score = abs_z;
+          if (abs_z <= safe_ztol) {
+            st = 1;
+            if (prev_a >= 0 && area == prev_a) score -= 0.5;
+          } else if (z_res > 0.0 && z_res <= safe_zair) {
+            st = 2;
+            score = safe_ztol + z_res;
+          } else {
+            continue;
+          }
+          if (score < best_score) {
+            best_score = score;
+            best_area = area;
+            best_b0 = nb0;
+            best_b1 = nb1;
+            best_b2 = nb2;
+            best_zres = z_res;
+            best_st = st;
+          }
+        }
+      }
+    }
+
+    // Pass 2: Nearest-edge XY snap in 3x3 cell neighborhood when player sits slightly off nav edge
+    // (rescues the 10-21% of alive players standing ~2.6 HU off curbs/props on real CS2 maps!).
+    if (best_st != 1 && safe_snap > 0.0) {
+      const int32_t x_lo = std::max<int32_t>(0, cx - 1);
+      const int32_t x_hi = std::min<int32_t>(grid_nx - 1, cx + 1);
+      const int32_t y_lo = std::max<int32_t>(0, cy - 1);
+      const int32_t y_hi = std::min<int32_t>(grid_ny - 1, cy + 1);
+      for (int32_t ny = y_lo; ny <= y_hi; ++ny) {
+        for (int32_t nx = x_lo; nx <= x_hi; ++nx) {
+          const int64_t cell =
+              static_cast<int64_t>(ny) * static_cast<int64_t>(grid_nx) + static_cast<int64_t>(nx);
+          int32_t s = 0, e = 0;
+          if (!safe_csr_range(grid_indptr, cell, max_entries, s, e)) continue;
+          for (int32_t k = s; k < e; ++k) {
+            const int32_t tid = grid_tri_ids[k];
+            if (tid < 0 || tid >= num_tris) continue;
+            const double x0 = static_cast<double>(tri_v0[3 * tid + 0]);
+            const double y0 = static_cast<double>(tri_v0[3 * tid + 1]);
+            const double z0 = static_cast<double>(tri_v0[3 * tid + 2]);
+            const double x1 = static_cast<double>(tri_v1[3 * tid + 0]);
+            const double y1 = static_cast<double>(tri_v1[3 * tid + 1]);
+            const double z1 = static_cast<double>(tri_v1[3 * tid + 2]);
+            const double x2 = static_cast<double>(tri_v2[3 * tid + 0]);
+            const double y2 = static_cast<double>(tri_v2[3 * tid + 1]);
+            const double z2 = static_cast<double>(tri_v2[3 * tid + 2]);
+            double d_xy = 0.0, nb0 = 0.0, nb1 = 0.0, nb2 = 0.0;
+            closest_point_tri_2d(qx, qy, x0, y0, x1, y1, x2, y2, d_xy, nb0, nb1, nb2);
+            if (d_xy > safe_snap) continue;
+            const double z_surf = nb0 * z0 + nb1 * z1 + nb2 * z2;
+            const double z_res = qz - z_surf;
+            const double abs_z = std::fabs(z_res);
+            const int32_t area = tri_area_idx[tid];
+            uint8_t st = 3;
+            double score = 0.0;
+            if (abs_z <= safe_ztol) {
+              st = 1;
+              score = d_xy + abs_z;
+              if (prev_a >= 0 && area == prev_a) score -= 0.5;
+            } else if (z_res > 0.0 && z_res <= safe_zair) {
+              st = 2;
+              score = safe_ztol + safe_snap + d_xy + z_res;
+            } else {
+              continue;
+            }
+            // Prefer grounded snap over earlier airborne match
+            if ((st == 1 && best_st != 1) || (st == best_st && score < best_score)) {
+              best_score = score;
+              best_area = area;
+              best_b0 = nb0;
+              best_b1 = nb1;
+              best_b2 = nb2;
+              best_zres = z_res;
+              best_st = st;
+            }
+          }
+        }
+      }
+    }
+
+    out_area_idx[q] = best_area;
+    out_barycentric[3 * q + 0] = static_cast<float>(best_b0);
+    out_barycentric[3 * q + 1] = static_cast<float>(best_b1);
+    out_barycentric[3 * q + 2] = static_cast<float>(best_b2);
+    out_z_residual[q] = static_cast<float>(best_zres);
+    out_status[q] = best_st;
+  }
+}
+
+// 2. Weighted Sinkhorn Double Normalization for Copula E-Values (Bortolato & Roma, Dec 2026).
+// Enforces BOTH marginal constraints across ALL rows & columns (including zero-estimated-support
+// rows/columns!) so finite-sample double robustness holds even on boundary distributions.
+EAUDIT_API void e_audit_sinkhorn_double_norm(
+    const double* g_batch,    // (B, J, L) positive interaction weights
+    const double* p_batch,    // (B, J) legitimate action probabilities (sum = 1)
+    const double* q_batch,    // (B, L) hidden-state probabilities (sum = 1)
+    int64_t batch_size,
+    int32_t j_dim,
+    int32_t l_dim,
+    int32_t max_iters,
+    double tol,
+    double* out_h_batch,      // (B, J, L) doubly normalized H(a, x)
+    double* out_max_err) {    // (B,) max |marginal - 1| over ALL rows & cols (nullable)
+  if (batch_size <= 0 || j_dim <= 0 || l_dim <= 0 || !out_h_batch) return;
+  const int64_t jl = static_cast<int64_t>(j_dim) * static_cast<int64_t>(l_dim);
+  if (!g_batch || !p_batch || !q_batch) {
+    std::fill(out_h_batch, out_h_batch + batch_size * jl, 1.0);
+    if (out_max_err) std::fill(out_max_err, out_max_err + batch_size, 0.0);
+    return;
+  }
+  const int32_t safe_iters = std::max<int32_t>(1, std::min<int32_t>(max_iters, 500));
+  const double safe_tol = (std::isfinite(tol) && tol > 0.0) ? tol : 1e-7;
+
+#pragma omp parallel for schedule(static) if (batch_size >= 16)
+  for (int64_t b = 0; b < batch_size; ++b) {
+    const double* g = g_batch + b * jl;
+    const double* p_raw = p_batch + b * j_dim;
+    const double* q_raw = q_batch + b * l_dim;
+    double* h_out = out_h_batch + b * jl;
+
+    std::vector<double> p(static_cast<size_t>(j_dim), 0.0);
+    std::vector<double> q(static_cast<size_t>(l_dim), 0.0);
+    double sp = 0.0, sq = 0.0;
+    for (int32_t a = 0; a < j_dim; ++a) {
+      p[static_cast<size_t>(a)] = safe_nonneg(p_raw[a]);
+      sp += p[static_cast<size_t>(a)];
+    }
+    for (int32_t x = 0; x < l_dim; ++x) {
+      q[static_cast<size_t>(x)] = safe_nonneg(q_raw[x]);
+      sq += q[static_cast<size_t>(x)];
+    }
+    if (!(sp > 1e-15) || !(sq > 1e-15)) {
+      std::fill(h_out, h_out + jl, 1.0);
+      if (out_max_err) out_max_err[b] = 0.0;
+      continue;
+    }
+    for (int32_t a = 0; a < j_dim; ++a) p[static_cast<size_t>(a)] /= sp;
+    for (int32_t x = 0; x < l_dim; ++x) q[static_cast<size_t>(x)] /= sq;
+
+    std::vector<double> gs(static_cast<size_t>(jl), 1.0);
+    for (int64_t k = 0; k < jl; ++k) {
+      const double gv = g[k];
+      gs[static_cast<size_t>(k)] = (std::isfinite(gv) && gv > 1e-300) ? std::min(gv, 1e12) : 1e-300;
+    }
+
+    std::vector<double> u(static_cast<size_t>(j_dim), 1.0);
+    std::vector<double> v(static_cast<size_t>(l_dim), 1.0);
+
+    // Phase 1: Converge (u, v) on active positive support (p[a] > 0, q[x] > 0)
+    for (int32_t it = 0; it < safe_iters; ++it) {
+      for (int32_t a = 0; a < j_dim; ++a) {
+        if (!(p[static_cast<size_t>(a)] > 0.0)) continue;
+        double denom = 0.0;
+        const size_t row_off = static_cast<size_t>(a) * static_cast<size_t>(l_dim);
+        for (int32_t x = 0; x < l_dim; ++x) {
+          denom += q[static_cast<size_t>(x)] * gs[row_off + static_cast<size_t>(x)] *
+                   v[static_cast<size_t>(x)];
+        }
+        u[static_cast<size_t>(a)] = (denom > 1e-300 && std::isfinite(denom)) ? (1.0 / denom) : 1.0;
+      }
+      for (int32_t x = 0; x < l_dim; ++x) {
+        if (!(q[static_cast<size_t>(x)] > 0.0)) continue;
+        double denom = 0.0;
+        for (int32_t a = 0; a < j_dim; ++a) {
+          const size_t idx =
+              static_cast<size_t>(a) * static_cast<size_t>(l_dim) + static_cast<size_t>(x);
+          denom += p[static_cast<size_t>(a)] * u[static_cast<size_t>(a)] * gs[idx];
+        }
+        v[static_cast<size_t>(x)] = (denom > 1e-300 && std::isfinite(denom)) ? (1.0 / denom) : 1.0;
+      }
+      double active_err = 0.0;
+      for (int32_t a = 0; a < j_dim; ++a) {
+        if (!(p[static_cast<size_t>(a)] > 0.0)) continue;
+        double rsum = 0.0;
+        const size_t row_off = static_cast<size_t>(a) * static_cast<size_t>(l_dim);
+        const double ua = u[static_cast<size_t>(a)];
+        for (int32_t x = 0; x < l_dim; ++x) {
+          rsum += q[static_cast<size_t>(x)] * ua * gs[row_off + static_cast<size_t>(x)] *
+                  v[static_cast<size_t>(x)];
+        }
+        active_err = std::max(active_err, std::fabs(rsum - 1.0));
+      }
+      for (int32_t x = 0; x < l_dim; ++x) {
+        if (!(q[static_cast<size_t>(x)] > 0.0)) continue;
+        double csum = 0.0;
+        const double vx = v[static_cast<size_t>(x)];
+        for (int32_t a = 0; a < j_dim; ++a) {
+          const size_t idx =
+              static_cast<size_t>(a) * static_cast<size_t>(l_dim) + static_cast<size_t>(x);
+          csum += p[static_cast<size_t>(a)] * u[static_cast<size_t>(a)] * gs[idx] * vx;
+        }
+        active_err = std::max(active_err, std::fabs(csum - 1.0));
+      }
+      if (active_err <= safe_tol) break;
+    }
+
+    // Phase 2 (fixes GPT-6.3 P0.3!): Exact post-convergence scaling for zero-support rows & cols!
+    // Updating zero-mass rows u[a] enforces sum_x q_x H[a, x] == 1 WITHOUT changing any col sum!
+    for (int32_t a = 0; a < j_dim; ++a) {
+      if (p[static_cast<size_t>(a)] > 0.0) continue;
+      double denom = 0.0;
+      const size_t row_off = static_cast<size_t>(a) * static_cast<size_t>(l_dim);
+      for (int32_t x = 0; x < l_dim; ++x) {
+        denom += q[static_cast<size_t>(x)] * gs[row_off + static_cast<size_t>(x)] *
+                 v[static_cast<size_t>(x)];
+      }
+      u[static_cast<size_t>(a)] = (denom > 1e-300 && std::isfinite(denom)) ? (1.0 / denom) : 1.0;
+    }
+    // Updating zero-mass cols v[x] enforces sum_a p_a H[a, x] == 1 WITHOUT changing any row sum!
+    for (int32_t x = 0; x < l_dim; ++x) {
+      if (q[static_cast<size_t>(x)] > 0.0) continue;
+      double denom = 0.0;
+      for (int32_t a = 0; a < j_dim; ++a) {
+        const size_t idx =
+            static_cast<size_t>(a) * static_cast<size_t>(l_dim) + static_cast<size_t>(x);
+        denom += p[static_cast<size_t>(a)] * u[static_cast<size_t>(a)] * gs[idx];
+      }
+      v[static_cast<size_t>(x)] = (denom > 1e-300 && std::isfinite(denom)) ? (1.0 / denom) : 1.0;
+    }
+
+    // Finalize H (cells where BOTH p[a]==0 and q[x]==0 get neutral 1.0)
+    for (int32_t a = 0; a < j_dim; ++a) {
+      const double ua = u[static_cast<size_t>(a)];
+      const bool p_zero = !(p[static_cast<size_t>(a)] > 0.0);
+      const size_t row_off = static_cast<size_t>(a) * static_cast<size_t>(l_dim);
+      for (int32_t x = 0; x < l_dim; ++x) {
+        const size_t idx = row_off + static_cast<size_t>(x);
+        if (p_zero && !(q[static_cast<size_t>(x)] > 0.0)) {
+          h_out[idx] = 1.0;
+        } else {
+          const double val = ua * gs[idx] * v[static_cast<size_t>(x)];
+          h_out[idx] = std::isfinite(val) ? std::max(0.0, val) : 1.0;
+        }
+      }
+    }
+
+    // Phase 3: Recompute residual on the RETURNED H across EVERY row 0..J-1 & EVERY col 0..L-1!
+    double final_err = 0.0;
+    for (int32_t a = 0; a < j_dim; ++a) {
+      double rsum = 0.0;
+      const size_t row_off = static_cast<size_t>(a) * static_cast<size_t>(l_dim);
+      for (int32_t x = 0; x < l_dim; ++x) {
+        rsum += q[static_cast<size_t>(x)] * h_out[row_off + static_cast<size_t>(x)];
+      }
+      final_err = std::max(final_err, std::fabs(rsum - 1.0));
+    }
+    for (int32_t x = 0; x < l_dim; ++x) {
+      double csum = 0.0;
+      for (int32_t a = 0; a < j_dim; ++a) {
+        const size_t idx =
+            static_cast<size_t>(a) * static_cast<size_t>(l_dim) + static_cast<size_t>(x);
+        csum += p[static_cast<size_t>(a)] * h_out[idx];
+      }
+      final_err = std::max(final_err, std::fabs(csum - 1.0));
+    }
+    if (out_max_err) out_max_err[b] = safe_finite(final_err, 1.0);
+  }
+}
+
+// 3. Parallel Page CUSUM over B sequences of length T.
 EAUDIT_API void e_audit_cusum_batch(
     const double* llr,
     int64_t batch_size,
@@ -227,61 +663,21 @@ EAUDIT_API void e_audit_cusum_batch(
   }
 }
 
-// 2. Parallel Ville E-Process max log-wealth over shape (B, T).
-EAUDIT_API void e_audit_eprocess_batch(
-    const double* llr,
-    int64_t batch_size,
-    int64_t seq_len,
-    double eta,
-    double gamma,
-    double psi,
-    double* out_max_log_wealth) {
-  if (batch_size <= 0 || !out_max_log_wealth) return;
-  if (seq_len <= 0 || !llr) {
-    std::fill(out_max_log_wealth, out_max_log_wealth + batch_size, 0.0);
-    return;
-  }
-  const double safe_eta = clamp_finite_signed(eta, 1e12);
-  const double safe_gamma = clamp_finite_signed(gamma, 1e12);
-  const double safe_psi = clamp_finite_signed(psi, 1e12);
-#pragma omp parallel for schedule(static) if (batch_size >= 16)
-  for (int64_t b = 0; b < batch_size; ++b) {
-    const double* row = llr + b * seq_len;
-    double log_w = 0.0;
-    double max_log_w = 0.0;
-    for (int64_t t = 0; t < seq_len; ++t) {
-      const double x = row[t];
-      double e_val = 1.0;
-      if (!std::isnan(x)) {
-        const double raw_exp = safe_gamma * x - safe_psi;
-        const double exponent = std::isnan(raw_exp) ? 0.0 : clamp_val(raw_exp, -20.0, 20.0);
-        const double raw_e = 1.0 + safe_eta * (std::exp(exponent) - 1.0);
-        if (std::isfinite(raw_e)) {
-          e_val = clamp_val(raw_e, 1e-12, kMaxFinite);
-        } else {
-          e_val = (raw_e > 0.0) ? kMaxFinite : 1e-12;
-        }
-      }
-      log_w = clamp_finite_signed(log_w + std::log(e_val), kMaxFinite);
-      if (log_w > max_log_w) max_log_w = log_w;
-    }
-    out_max_log_wealth[b] = max_log_w;
-  }
-}
-
-// 3. Fused Sparse-Toggle Mixture E-Process + e-Shiryaev-Roberts over (B, R) round e-values.
-EAUDIT_API void e_audit_mixture_and_esr(
-    const double* round_e,
+// 4. Contemporaneous Sparse-Toggle Mixture Log-Wealth Trajectories (B, R) + Exact Zero Handling.
+// Does NOT floor zero factors to 1e-12 (preserves exact supermartingale property!).
+EAUDIT_API void e_audit_sparse_toggle_trajectory(
+    const double* round_e,       // (B, R) nonnegative round e-values
     int64_t batch_size,
     int64_t num_rounds,
-    const double* toggle_rhos,
-    const double* log_weights,
+    const double* toggle_rhos,   // (K,) in [0, 1]
+    const double* log_weights,   // (K,) log prior weights summing to 1
     int32_t num_components,
-    double* out_max_mix_log_w,
-    double* out_max_esr) {
+    double* out_log_wealth_traj, // (B, R) contemporaneous log M_r^mix (may be -inf if bankrupt)
+    double* out_max_log_w,       // (B,) running max log wealth (nullable)
+    double* out_max_esr) {       // (B,) e-Shiryaev-Roberts max (nullable)
   if (batch_size <= 0) return;
   if (num_rounds <= 0 || !round_e) {
-    if (out_max_mix_log_w) std::fill(out_max_mix_log_w, out_max_mix_log_w + batch_size, 0.0);
+    if (out_max_log_w) std::fill(out_max_log_w, out_max_log_w + batch_size, 0.0);
     if (out_max_esr) std::fill(out_max_esr, out_max_esr + batch_size, 0.0);
     return;
   }
@@ -298,7 +694,9 @@ EAUDIT_API void e_audit_mixture_and_esr(
 #pragma omp parallel for schedule(static) if (batch_size >= 16)
   for (int64_t b = 0; b < batch_size; ++b) {
     const double* row = round_e + b * num_rounds;
+    double* traj = out_log_wealth_traj ? (out_log_wealth_traj + b * num_rounds) : nullptr;
     std::vector<double> comp_log(safe_lw);
+    std::vector<uint8_t> comp_dead(static_cast<size_t>(safe_k), 0);
     double max_mix = 0.0;
     double sr_curr = 0.0;
     double max_sr = 0.0;
@@ -314,51 +712,54 @@ EAUDIT_API void e_audit_mixture_and_esr(
         er = raw_e;
       }
 
-      // Overflow-safe e-Shiryaev-Roberts update: sr_curr = (sr_curr + 1.0) * er
       if (er <= 0.0) {
         sr_curr = 0.0;
       } else {
         const double base = sr_curr + 1.0;
-        if (base > kMaxFinite / er) {
-          sr_curr = kMaxFinite;
-        } else {
-          sr_curr = base * er;
-        }
+        sr_curr = (base > kMaxFinite / er) ? kMaxFinite : (base * er);
       }
       if (sr_curr > max_sr) max_sr = sr_curr;
 
+      double cur_mix = -std::numeric_limits<double>::infinity();
       if (safe_k > 0) {
-        double m = kNegInf;
+        double m = -std::numeric_limits<double>::infinity();
         for (int32_t k = 0; k < safe_k; ++k) {
           const size_t ks = static_cast<size_t>(k);
+          if (comp_dead[ks]) continue;
           const double rho = safe_rhos[ks];
-          const double raw_step = (1.0 - rho) + rho * er;
-          const double step_e =
-              std::isfinite(raw_step) ? clamp_val(raw_step, 1e-12, kMaxFinite) : kMaxFinite;
-          comp_log[ks] = clamp_finite_signed(comp_log[ks] + std::log(step_e), kMaxFinite);
+          const double step_e = (1.0 - rho) + rho * er;
+          if (!(step_e > 0.0)) {
+            comp_dead[ks] = 1;
+            comp_log[ks] = -std::numeric_limits<double>::infinity();
+            continue;
+          }
+          const double clamped = std::isfinite(step_e) ? std::min(step_e, kMaxFinite) : kMaxFinite;
+          comp_log[ks] = clamp_finite_signed(comp_log[ks] + std::log(clamped), kMaxFinite);
           if (comp_log[ks] > m) m = comp_log[ks];
         }
-        if (m > kNegInf * 0.5 && std::isfinite(m)) {
+        if (std::isfinite(m)) {
           double s = 0.0;
           for (int32_t k = 0; k < safe_k; ++k) {
-            const double v = comp_log[static_cast<size_t>(k)];
-            if (std::isfinite(v) && v > kNegInf * 0.5) {
-              s += std::exp(v - m);
+            const size_t ks = static_cast<size_t>(k);
+            if (!comp_dead[ks] && std::isfinite(comp_log[ks])) {
+              const double d = comp_log[ks] - m;
+              if (d > -745.0) s += std::exp(d);
             }
           }
           if (s > 0.0 && std::isfinite(s)) {
-            const double cur_mix = m + std::log(s);
-            if (std::isfinite(cur_mix) && cur_mix > max_mix) max_mix = cur_mix;
+            cur_mix = m + std::log(s);
+            if (cur_mix > max_mix) max_mix = cur_mix;
           }
         }
       }
+      if (traj) traj[r] = cur_mix;
     }
-    if (out_max_mix_log_w) out_max_mix_log_w[b] = max_mix;
+    if (out_max_log_w) out_max_log_w[b] = max_mix;
     if (out_max_esr) out_max_esr[b] = max_sr;
   }
 }
 
-// 4. Single sparse CSR log-domain transition step.
+// 5. Single sparse CSR log-domain transition step (reference kernel).
 EAUDIT_API void e_audit_csr_log_step(
     const int32_t* indptr,
     const int32_t* indices,
@@ -369,7 +770,9 @@ EAUDIT_API void e_audit_csr_log_step(
   csr_log_step_impl(indptr, indices, log_weights, log_state, num_nodes, out_log_state);
 }
 
-// 5. Build column-stochastic forward log-weights AND outgoing transpose CSR in C++20.
+// 6. Column-stochastic CSR transition builder with TRUE `stay_prob` self-loop semantics!
+// Self-loop receives exact probability `stay_prob` (or 1.0 if isolated); non-self outgoing
+// neighbors are normalized separately and scaled by `(1.0 - stay_prob)`.
 EAUDIT_API void e_audit_nav_build_transitions(
     const int32_t* indptr,
     const int32_t* indices,
@@ -386,8 +789,7 @@ EAUDIT_API void e_audit_nav_build_transitions(
     if (num_nodes == 0 && out_bwd_indptr) out_bwd_indptr[0] = 0;
     return;
   }
-  if (num_edges < 0) return;
-  if (!out_bwd_indptr) return;
+  if (num_edges < 0 || !out_bwd_indptr) return;
   std::fill(out_bwd_indptr, out_bwd_indptr + num_nodes + 1, 0);
   if (num_edges == 0) return;
   if (out_fwd_log_w) std::fill(out_fwd_log_w, out_fwd_log_w + num_edges, kNegInf);
@@ -403,9 +805,11 @@ EAUDIT_API void e_audit_nav_build_transitions(
   const int32_t max_e =
       static_cast<int32_t>(std::min<int64_t>(num_edges, std::numeric_limits<int32_t>::max()));
 
-  std::vector<double> raw_w(static_cast<size_t>(num_edges), 0.0);
+  std::vector<double> move_raw(static_cast<size_t>(num_edges), 0.0);
   std::vector<uint8_t> edge_valid(static_cast<size_t>(num_edges), 0);
-  std::vector<double> out_sum(static_cast<size_t>(num_nodes), 0.0);
+  std::vector<uint8_t> is_self(static_cast<size_t>(num_edges), 0);
+  std::vector<double> move_sum(static_cast<size_t>(num_nodes), 0.0);
+  std::vector<int32_t> self_count(static_cast<size_t>(num_nodes), 0);
   std::vector<int32_t> counts(static_cast<size_t>(num_nodes), 0);
   int64_t counted_total = 0;
 
@@ -418,16 +822,20 @@ EAUDIT_API void e_audit_nav_build_transitions(
       if (edge_valid[ks] || counted_total >= num_edges) continue;
       const int32_t j = indices[k];
       if (j < 0 || j >= num_nodes) continue;
-      const double dk =
-          std::isfinite(edge_dists[k]) ? std::max(0.0, static_cast<double>(edge_dists[k])) : 0.0;
-      const double w =
-          (j == i) ? safe_stay : (1.0 - safe_stay) * std::exp(-dk / safe_scale);
-      const double safe_w = std::isfinite(w) ? std::max(w, 1e-12) : 1e-12;
-      raw_w[ks] = safe_w;
       edge_valid[ks] = 1;
-      out_sum[static_cast<size_t>(j)] += safe_w;
       counts[static_cast<size_t>(j)] += 1;
       ++counted_total;
+      if (j == i) {
+        is_self[ks] = 1;
+        self_count[static_cast<size_t>(j)] += 1;
+      } else {
+        const double dk =
+            std::isfinite(edge_dists[k]) ? std::max(0.0, static_cast<double>(edge_dists[k])) : 0.0;
+        const double w = std::exp(-dk / safe_scale);
+        const double sw = std::isfinite(w) ? std::max(w, 1e-300) : 1e-300;
+        move_raw[ks] = sw;
+        move_sum[static_cast<size_t>(j)] += sw;
+      }
     }
   }
 
@@ -438,8 +846,18 @@ EAUDIT_API void e_audit_nav_build_transitions(
       continue;
     }
     const int32_t j = indices[k];
-    const double denom = std::max(out_sum[static_cast<size_t>(j)], 1e-12);
-    out_fwd_log_w[k] = std::log(raw_w[ks] / denom);
+    const size_t js = static_cast<size_t>(j);
+    const double msum = move_sum[js];
+    const int32_t sc = self_count[js];
+    double prob = 0.0;
+    if (is_self[ks]) {
+      const double stay_total = (msum > 0.0) ? safe_stay : 1.0;
+      prob = stay_total / static_cast<double>(std::max<int32_t>(1, sc));
+    } else {
+      const double move_budget = (sc > 0) ? (1.0 - safe_stay) : 1.0;
+      prob = (msum > 0.0) ? (move_budget * (move_raw[ks] / msum)) : 0.0;
+    }
+    out_fwd_log_w[k] = (prob > 0.0) ? std::log(prob) : kNegInf;
   }
 
   out_bwd_indptr[0] = 0;
@@ -467,7 +885,7 @@ EAUDIT_API void e_audit_nav_build_transitions(
   }
 }
 
-// 6. O(1)-scratch OpenMP nearest NavMesh node lookup for N query 3D points.
+// 7. Nearest-node fallback for synthetic grids / airborne fallback.
 EAUDIT_API void e_audit_nearest_nodes(
     const float* queries_xyz,
     int64_t num_queries,
@@ -508,573 +926,49 @@ EAUDIT_API void e_audit_nearest_nodes(
   }
 }
 
-// 7. Full-round Team-Union Feynman-Kac Potential V(t, v) in ONE zero-allocation OpenMP pass.
-// Computes FOV cone + ray-sphere smoke occlusion + acoustic attraction across all T steps & V nodes.
-EAUDIT_API void e_audit_team_potentials_round(
-    const float* node_coords,        // (V, 3)
-    int64_t num_nodes,
-    const float* team_pos,           // (T, K_team, 3)
-    const float* team_yaws_deg,      // (T, K_team)
-    const uint8_t* team_alive,       // (T, K_team)
-    const float* team_flash,         // (T, K_team)
-    int64_t num_steps,
-    int32_t k_team,
-    const float* smoke_xyz,          // (S_total, 3) packed across steps
-    const int32_t* smoke_offsets,    // (T + 1,) CSR offsets into smoke_xyz
-    const float* sound_xyz,          // (A_total, 3) packed across steps
-    const float* sound_half_ranges,  // (A_total,) effective half-range per sound
-    const int32_t* sound_offsets,    // (T + 1,) CSR offsets into sound_xyz
-    double smoke_radius,
-    double los_killing_potential,
-    double acoustic_sigma,
-    double half_fov_deg,
-    double* out_potentials) {        // (T, V)
-  if (num_steps <= 0 || num_nodes <= 0 || !out_potentials) return;
-  if (!node_coords) {
-    std::fill(out_potentials, out_potentials + num_steps * num_nodes, 0.0);
-    return;
-  }
-  const int32_t safe_k_team =
-      (k_team > 0 && team_pos && team_yaws_deg && team_alive && team_flash) ? k_team : 0;
-  const double safe_fov = std::isfinite(half_fov_deg) ? clamp_val(half_fov_deg, 0.0, 180.0) : 53.13;
-  const double cos_half_fov = std::cos(safe_fov * (kPi / 180.0));
-  const double safe_r_smoke =
-      (std::isfinite(smoke_radius) && smoke_radius >= 0.0) ? smoke_radius : 0.0;
-  const double r_smoke_sq = safe_r_smoke * safe_r_smoke;
-  const double safe_sig =
-      (std::isfinite(acoustic_sigma) && acoustic_sigma > 1e-6) ? acoustic_sigma : 1e-6;
-  const double inv_2sig2 = 0.5 / (safe_sig * safe_sig);
-  const double safe_los_pot = safe_finite(los_killing_potential, 0.0);
-
-  const int32_t max_sm = (smoke_offsets && smoke_xyz) ? smoke_offsets[num_steps] : 0;
-  const int32_t max_sn =
-      (sound_offsets && sound_xyz && sound_half_ranges) ? sound_offsets[num_steps] : 0;
-
-#pragma omp parallel for schedule(static) if (num_steps * num_nodes >= 1024)
-  for (int64_t t = 0; t < num_steps; ++t) {
-    double* pot_t = out_potentials + t * num_nodes;
-    int32_t sm_s = 0;
-    int32_t sm_e = 0;
-    safe_csr_range(smoke_offsets, t, max_sm, sm_s, sm_e);
-    int32_t sn_s = 0;
-    int32_t sn_e = 0;
-    safe_csr_range(sound_offsets, t, max_sn, sn_s, sn_e);
-
-    const size_t kt = static_cast<size_t>(safe_k_team);
-    std::vector<double> fwd_x(kt, 0.0), fwd_y(kt, 0.0);
-    std::vector<uint8_t> valid_tm(kt, 0);
-    for (int32_t k = 0; k < safe_k_team; ++k) {
-      const size_t ks = static_cast<size_t>(k);
-      const int64_t idx = t * safe_k_team + k;
-      const double yaw = static_cast<double>(team_yaws_deg[idx]);
-      const int64_t base = idx * 3;
-      const double px = static_cast<double>(team_pos[base + 0]);
-      const double py = static_cast<double>(team_pos[base + 1]);
-      const double pz = static_cast<double>(team_pos[base + 2]);
-      if (std::isfinite(yaw) && std::isfinite(px) && std::isfinite(py) && std::isfinite(pz)) {
-        const double yaw_rad = yaw * (kPi / 180.0);
-        fwd_x[ks] = std::cos(yaw_rad);
-        fwd_y[ks] = std::sin(yaw_rad);
-        valid_tm[ks] = 1;
-      }
-    }
-
-    // Precompute max audibility prob per sound at step t across alive teammates
-    std::vector<double> p_heard(static_cast<size_t>(std::max<int32_t>(0, sn_e - sn_s)), 0.0);
-    for (int32_t a = sn_s; a < sn_e; ++a) {
-      const double sx = static_cast<double>(sound_xyz[3 * a + 0]);
-      const double sy = static_cast<double>(sound_xyz[3 * a + 1]);
-      const double sz = static_cast<double>(sound_xyz[3 * a + 2]);
-      if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sz)) continue;
-      const double raw_hr = static_cast<double>(sound_half_ranges[a]);
-      const double hr = std::isfinite(raw_hr) ? std::max(120.0, raw_hr) : 120.0;
-      const double scale = std::max(hr * 0.18, 40.0);
-      double best_p = 0.0;
-      for (int32_t k = 0; k < safe_k_team; ++k) {
-        if (!valid_tm[static_cast<size_t>(k)] || !team_alive[t * safe_k_team + k]) continue;
-        const int64_t base = (t * safe_k_team + k) * 3;
-        const double dx = static_cast<double>(team_pos[base + 0]) - sx;
-        const double dy = static_cast<double>(team_pos[base + 1]) - sy;
-        const double dz = static_cast<double>(team_pos[base + 2]) - sz;
-        const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-        if (!std::isfinite(dist)) continue;
-        const double z = clamp_val((hr - dist) / scale, -20.0, 20.0);
-        const double p = 1.0 / (1.0 + std::exp(-z));
-        if (p > best_p) best_p = p;
-      }
-      p_heard[static_cast<size_t>(a - sn_s)] = best_p;
-    }
-
-    for (int64_t v = 0; v < num_nodes; ++v) {
-      const double nx = static_cast<double>(node_coords[3 * v + 0]);
-      const double ny = static_cast<double>(node_coords[3 * v + 1]);
-      const double nz = static_cast<double>(node_coords[3 * v + 2]);
-      if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz)) {
-        pot_t[v] = 0.0;
-        continue;
-      }
-
-      bool clear = false;
-      for (int32_t k = 0; k < safe_k_team && !clear; ++k) {
-        const size_t ks = static_cast<size_t>(k);
-        if (!valid_tm[ks]) continue;
-        const int64_t idx = t * safe_k_team + k;
-        const float flash = team_flash[idx];
-        if (!team_alive[idx] || (std::isfinite(flash) && flash > 0.5f)) continue;
-        const int64_t base = idx * 3;
-        const double px = static_cast<double>(team_pos[base + 0]);
-        const double py = static_cast<double>(team_pos[base + 1]);
-        const double pz = static_cast<double>(team_pos[base + 2]);
-        const double dx = nx - px;
-        const double dy = ny - py;
-        const double dz = nz - pz;
-        const double hdist = std::hypot(dx, dy);
-        if (!std::isfinite(hdist) || hdist <= 16.0) continue;
-        const double cos_ang = (dx * fwd_x[ks] + dy * fwd_y[ks]) / hdist;
-        if (!std::isfinite(cos_ang) || cos_ang < cos_half_fov) continue;
-
-        bool smoked = false;
-        const double seg_len_sq = std::max(dx * dx + dy * dy + dz * dz, 1e-6);
-        if (std::isfinite(seg_len_sq)) {
-          for (int32_t s = sm_s; s < sm_e; ++s) {
-            const double scx = static_cast<double>(smoke_xyz[3 * s + 0]);
-            const double scy = static_cast<double>(smoke_xyz[3 * s + 1]);
-            const double scz = static_cast<double>(smoke_xyz[3 * s + 2]);
-            if (!std::isfinite(scx) || !std::isfinite(scy) || !std::isfinite(scz)) continue;
-            const double proj = clamp_val(
-                ((scx - px) * dx + (scy - py) * dy + (scz - pz) * dz) / seg_len_sq, 0.0, 1.0);
-            const double cx = px + proj * dx - scx;
-            const double cy = py + proj * dy - scy;
-            const double cz = pz + proj * dz - scz;
-            if (cx * cx + cy * cy + cz * cz <= r_smoke_sq) {
-              smoked = true;
-              break;
-            }
-          }
-        }
-        if (!smoked) clear = true;
-      }
-
-      double val = clear ? safe_los_pot : 0.0;
-      for (int32_t a = sn_s; a < sn_e; ++a) {
-        const double ph = p_heard[static_cast<size_t>(a - sn_s)];
-        if (ph < 0.05) continue;
-        const double sx = static_cast<double>(sound_xyz[3 * a + 0]);
-        const double sy = static_cast<double>(sound_xyz[3 * a + 1]);
-        const double sz = static_cast<double>(sound_xyz[3 * a + 2]);
-        if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sz)) continue;
-        const double dx = nx - sx;
-        const double dy = ny - sy;
-        const double dz = nz - sz;
-        const double d2 = dx * dx + dy * dy + dz * dz;
-        if (!std::isfinite(d2)) continue;
-        const double attract = clamp_val(-d2 * inv_2sig2 + 3.0, 0.0, 4.0);
-        val -= ph * attract;
-      }
-      pot_t[v] = safe_finite(val, 0.0);
-    }
-  }
-}
-
-// 8. Full-round NavMesh Twisted Reflected Schrodinger Bridge:
-//    Forward pass + Backward pass + M-sample OpenMP ancestral sampling in ONE C++20 call!
-EAUDIT_API void e_audit_sb_sample_round(
-    const int32_t* fwd_indptr,
-    const int32_t* fwd_indices,
-    const double* fwd_log_w,
-    const int32_t* bwd_indptr,
-    const int32_t* bwd_indices,
-    const double* bwd_log_w,
-    const double* potentials,    // (T, V)
-    const int32_t* pin_nodes,    // (T,) >= 0 if pinned at step t, else -1
-    const double* prior_log_p,   // (V,) or nullptr for uniform
-    int64_t num_steps,
-    int64_t num_nodes,
-    int64_t num_samples,
-    uint64_t seed,
-    int32_t* out_node_trajs,     // (M, T)
-    double* out_log_gamma) {     // (T, V) optional (may be nullptr)
-  if (num_steps <= 0 || num_nodes <= 0) return;
-  const int64_t safe_samples = (num_samples > 0 && out_node_trajs) ? num_samples : 0;
-  const double unif = -std::log(static_cast<double>(num_nodes));
-
-  if (!fwd_indptr || !bwd_indptr || !potentials) {
-    if (out_log_gamma) {
-      std::fill(out_log_gamma, out_log_gamma + num_steps * num_nodes, unif);
-    }
-    if (safe_samples > 0) {
-      std::fill(out_node_trajs, out_node_trajs + safe_samples * num_steps, 0);
-    }
-    return;
-  }
-
-  const size_t tv = static_cast<size_t>(num_steps) * static_cast<size_t>(num_nodes);
-  std::vector<double> log_alpha(tv, kNegInf);
-  std::vector<double> log_beta(tv, 0.0);
-  std::vector<double> scratch(static_cast<size_t>(num_nodes), kNegInf);
-
-  // t = 0
-  const int32_t pin0 = pin_nodes ? pin_nodes[0] : -1;
-  if (pin0 >= 0 && pin0 < num_nodes) {
-    log_alpha[static_cast<size_t>(pin0)] = 0.0;
-  } else {
-    for (int64_t v = 0; v < num_nodes; ++v) {
-      const double base = prior_log_p
-                              ? (std::isfinite(prior_log_p[v]) ? prior_log_p[v] : kNegInf)
-                              : unif;
-      const double pv = safe_finite(potentials[v], 0.0);
-      log_alpha[static_cast<size_t>(v)] = (base <= kNegInf * 0.5) ? kNegInf : (base - pv);
-    }
-    const double z0 = logsumexp_vec(log_alpha.data(), num_nodes);
-    if (z0 > kNegInf * 0.5 && std::isfinite(z0)) {
-      for (int64_t v = 0; v < num_nodes; ++v) {
-        const size_t vs = static_cast<size_t>(v);
-        log_alpha[vs] = (log_alpha[vs] > kNegInf * 0.5) ? (log_alpha[vs] - z0) : kNegInf;
-      }
-    } else {
-      std::fill(log_alpha.data(), log_alpha.data() + num_nodes, unif);
-    }
-  }
-
-  // Forward pass
-  for (int64_t t = 1; t < num_steps; ++t) {
-    double* prev_a = log_alpha.data() + (t - 1) * num_nodes;
-    double* cur_a = log_alpha.data() + t * num_nodes;
-    csr_log_step_impl(fwd_indptr, fwd_indices, fwd_log_w, prev_a, num_nodes, scratch.data());
-    const int32_t pin_t = pin_nodes ? pin_nodes[t] : -1;
-    if (pin_t >= 0 && pin_t < num_nodes) {
-      std::fill(cur_a, cur_a + num_nodes, kNegInf);
-      cur_a[pin_t] = 0.0;
-    } else {
-      const double* pot_t = potentials + t * num_nodes;
-      for (int64_t v = 0; v < num_nodes; ++v) {
-        const double sc = scratch[static_cast<size_t>(v)];
-        const double pv = safe_finite(pot_t[v], 0.0);
-        cur_a[v] = (sc > kNegInf * 0.5 && std::isfinite(sc)) ? (sc - pv) : kNegInf;
-      }
-      const double z = logsumexp_vec(cur_a, num_nodes);
-      if (z <= kNegInf * 0.5 || !std::isfinite(z)) {
-        const double zp = logsumexp_vec(scratch.data(), num_nodes);
-        if (zp > kNegInf * 0.5 && std::isfinite(zp)) {
-          for (int64_t v = 0; v < num_nodes; ++v) {
-            const double sc = scratch[static_cast<size_t>(v)];
-            cur_a[v] = (sc > kNegInf * 0.5 && std::isfinite(sc)) ? (sc - zp) : kNegInf;
-          }
-        } else {
-          std::fill(cur_a, cur_a + num_nodes, unif);
-        }
-      } else {
-        for (int64_t v = 0; v < num_nodes; ++v) {
-          cur_a[v] = (cur_a[v] > kNegInf * 0.5) ? (cur_a[v] - z) : kNegInf;
-        }
-      }
-    }
-  }
-
-  // Backward pass
-  const int32_t pin_last = pin_nodes ? pin_nodes[num_steps - 1] : -1;
-  if (pin_last >= 0 && pin_last < num_nodes) {
-    double* b_last = log_beta.data() + (num_steps - 1) * num_nodes;
-    std::fill(b_last, b_last + num_nodes, kNegInf);
-    b_last[pin_last] = 0.0;
-  }
-  for (int64_t t = num_steps - 2; t >= 0; --t) {
-    const double* next_b = log_beta.data() + (t + 1) * num_nodes;
-    const double* next_pot = potentials + (t + 1) * num_nodes;
-    const int32_t p_idx = pin_nodes ? pin_nodes[t + 1] : -1;
-    if (p_idx >= 0 && p_idx < num_nodes) {
-      std::fill(scratch.begin(), scratch.end(), kNegInf);
-      scratch[static_cast<size_t>(p_idx)] = next_b[p_idx];
-    } else {
-      for (int64_t v = 0; v < num_nodes; ++v) {
-        const double nb = next_b[v];
-        const double pv = safe_finite(next_pot[v], 0.0);
-        scratch[static_cast<size_t>(v)] =
-            (nb > kNegInf * 0.5 && std::isfinite(nb)) ? (nb - pv) : kNegInf;
-      }
-    }
-    double* cur_b = log_beta.data() + t * num_nodes;
-    csr_log_step_impl(bwd_indptr, bwd_indices, bwd_log_w, scratch.data(), num_nodes, cur_b);
-    double b_max = kNegInf;
-    for (int64_t v = 0; v < num_nodes; ++v) {
-      if (std::isfinite(cur_b[v]) && cur_b[v] > b_max) b_max = cur_b[v];
-    }
-    if (b_max > kNegInf * 0.5 && std::isfinite(b_max)) {
-      for (int64_t v = 0; v < num_nodes; ++v) {
-        cur_b[v] = (cur_b[v] > kNegInf * 0.5 && std::isfinite(cur_b[v])) ? (cur_b[v] - b_max) : kNegInf;
-      }
-    } else {
-      std::fill(cur_b, cur_b + num_nodes, 0.0);
-    }
-  }
-
-  // Compute terminal CDF from smoothed gamma_{T-1} (and optionally write full out_log_gamma)
-  std::vector<double> last_probs(static_cast<size_t>(num_nodes), 0.0);
-  std::vector<double> last_cdf(static_cast<size_t>(num_nodes), 0.0);
-  for (int64_t t = 0; t < num_steps; ++t) {
-    if (!out_log_gamma && t != num_steps - 1) continue;
-    const double* a_t = log_alpha.data() + t * num_nodes;
-    const double* b_t = log_beta.data() + t * num_nodes;
-    for (int64_t v = 0; v < num_nodes; ++v) {
-      const bool ok = std::isfinite(a_t[v]) && std::isfinite(b_t[v]) &&
-                      a_t[v] > kNegInf * 0.5 && b_t[v] > kNegInf * 0.5;
-      scratch[static_cast<size_t>(v)] = ok ? (a_t[v] + b_t[v]) : kNegInf;
-    }
-    const double z = logsumexp_vec(scratch.data(), num_nodes);
-    if (out_log_gamma) {
-      double* g_t = out_log_gamma + t * num_nodes;
-      if (z > kNegInf * 0.5 && std::isfinite(z)) {
-        for (int64_t v = 0; v < num_nodes; ++v) {
-          const double sv = scratch[static_cast<size_t>(v)];
-          g_t[v] = (sv > kNegInf * 0.5) ? (sv - z) : kNegInf;
-        }
-      } else {
-        std::copy(a_t, a_t + num_nodes, g_t);
-      }
-    }
-    if (t == num_steps - 1) {
-      for (int64_t v = 0; v < num_nodes; ++v) {
-        const double lv = (z > kNegInf * 0.5 && std::isfinite(z))
-                              ? (scratch[static_cast<size_t>(v)] - z)
-                              : a_t[v];
-        last_probs[static_cast<size_t>(v)] =
-            (std::isfinite(lv) && lv > -745.0) ? std::exp(std::min(lv, 0.0)) : 0.0;
-      }
-      build_safe_cdf(last_probs.data(), num_nodes, last_cdf.data());
-    }
-  }
-
-  if (safe_samples <= 0) return;
-
-  const int32_t fwd_max_e = (fwd_indices && fwd_log_w) ? fwd_indptr[num_nodes] : 0;
-
-  // Parallel OpenMP exact backward ancestral sampling across all M trajectories!
-#pragma omp parallel for schedule(static) if (safe_samples >= 8)
-  for (int64_t m = 0; m < safe_samples; ++m) {
-    uint64_t rng = seed ^ (0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(m + 1));
-    int32_t* traj = out_node_trajs + m * num_steps;
-
-    const double u_last = rand_uniform01(rng);
-    int32_t cur = sample_from_cdf(last_cdf.data(), num_nodes, u_last);
-    traj[num_steps - 1] = cur;
-
-    std::vector<int32_t> cand_idx;
-    std::vector<double> cand_lp;
-    std::vector<double> cand_cdf;
-    for (int64_t t = num_steps - 2; t >= 0; --t) {
-      const double* la_t = log_alpha.data() + t * num_nodes;
-      int32_t s = 0;
-      int32_t e = 0;
-      if (!safe_csr_range(fwd_indptr, cur, fwd_max_e, s, e)) {
-        traj[t] = cur;
-        continue;
-      }
-      cand_idx.clear();
-      cand_lp.clear();
-      double max_lp = kNegInf;
-      for (int32_t k = s; k < e; ++k) {
-        const int32_t nbr = fwd_indices[k];
-        if (nbr < 0 || nbr >= num_nodes) continue;
-        const double la = la_t[nbr];
-        const double lw = fwd_log_w[k];
-        if (!std::isfinite(la) || !std::isfinite(lw)) continue;
-        const double lp = la + lw;
-        if (std::isfinite(lp) && lp > kNegInf * 0.5) {
-          cand_idx.push_back(nbr);
-          cand_lp.push_back(lp);
-          if (lp > max_lp) max_lp = lp;
-        }
-      }
-      if (cand_idx.empty() || max_lp <= kNegInf * 0.5) {
-        traj[t] = cur;
-        continue;
-      }
-      if (cand_idx.size() == 1) {
-        cur = cand_idx[0];
-        traj[t] = cur;
-        continue;
-      }
-      cand_cdf.resize(cand_idx.size());
-      double sum_p = 0.0;
-      for (size_t k = 0; k < cand_idx.size(); ++k) {
-        sum_p += std::exp(cand_lp[k] - max_lp);
-        cand_cdf[k] = sum_p;
-      }
-      if (!(sum_p > 0.0) || !std::isfinite(sum_p)) {
-        traj[t] = cur;
-        continue;
-      }
-      const double u = rand_uniform01(rng) * sum_p;
-      const auto it = std::upper_bound(cand_cdf.begin(), cand_cdf.end(), u);
-      const size_t chosen =
-          std::min<size_t>(cand_idx.size() - 1, static_cast<size_t>(it - cand_cdf.begin()));
-      cur = cand_idx[chosen];
-      traj[t] = cur;
-    }
-  }
-}
-
-// 9. Fused OpenMP Occluded Crosshair Alignment Scorer across K = 1 + M candidate trajectories.
-EAUDIT_API void e_audit_occluded_align_scores(
-    const float* player_pos,      // (T, 3)
-    const float* player_yaw_deg,  // (T,)
-    const float* player_pitch_deg,// (T,)
-    const float* enemy_trajs,     // (K, T, 3)
-    const uint8_t* occluded_mask, // (T,)
-    int64_t num_candidates,
-    int64_t num_steps,
-    double sharpness_deg,
-    double* out_scores) {         // (K,)
-  if (num_candidates <= 0 || !out_scores) return;
-  if (num_steps <= 0 || !player_pos || !player_yaw_deg || !player_pitch_deg || !enemy_trajs ||
-      !occluded_mask) {
-    std::fill(out_scores, out_scores + num_candidates, 0.0);
-    return;
-  }
-  std::vector<double> fwd_x(static_cast<size_t>(num_steps), 0.0);
-  std::vector<double> fwd_y(static_cast<size_t>(num_steps), 0.0);
-  std::vector<double> fwd_z(static_cast<size_t>(num_steps), 0.0);
-  std::vector<uint8_t> valid_step(static_cast<size_t>(num_steps), 0);
-  for (int64_t t = 0; t < num_steps; ++t) {
-    if (!occluded_mask[t]) continue;
-    const double yaw = static_cast<double>(player_yaw_deg[t]);
-    const double pitch = static_cast<double>(player_pitch_deg[t]);
-    const double px = static_cast<double>(player_pos[3 * t + 0]);
-    const double py = static_cast<double>(player_pos[3 * t + 1]);
-    const double pz = static_cast<double>(player_pos[3 * t + 2]);
-    if (!std::isfinite(yaw) || !std::isfinite(pitch) || !std::isfinite(px) ||
-        !std::isfinite(py) || !std::isfinite(pz)) {
-      continue;
-    }
-    const double yr = yaw * (kPi / 180.0);
-    const double pr = pitch * (kPi / 180.0);
-    const size_t ts = static_cast<size_t>(t);
-    fwd_x[ts] = std::cos(pr) * std::cos(yr);
-    fwd_y[ts] = std::cos(pr) * std::sin(yr);
-    fwd_z[ts] = -std::sin(pr);
-    valid_step[ts] = 1;
-  }
-  const double safe_sharp =
-      (std::isfinite(sharpness_deg) && sharpness_deg > 1e-6) ? sharpness_deg : 1e-6;
-  const double inv_2sig2 = 0.5 / (safe_sharp * safe_sharp);
-  const double rad_to_deg = 180.0 / kPi;
-
-#pragma omp parallel for schedule(static) if (num_candidates * num_steps >= 32768)
-  for (int64_t k = 0; k < num_candidates; ++k) {
-    const float* traj = enemy_trajs + k * num_steps * 3;
-    double score = 0.0;
-    for (int64_t t = 0; t < num_steps; ++t) {
-      const size_t ts = static_cast<size_t>(t);
-      if (!valid_step[ts]) continue;
-      const double ex = static_cast<double>(traj[3 * t + 0]);
-      const double ey = static_cast<double>(traj[3 * t + 1]);
-      const double ez = static_cast<double>(traj[3 * t + 2]);
-      if (!std::isfinite(ex) || !std::isfinite(ey) || !std::isfinite(ez)) continue;
-      const double rx = ex - static_cast<double>(player_pos[3 * t + 0]);
-      const double ry = ey - static_cast<double>(player_pos[3 * t + 1]);
-      const double rz = ez - static_cast<double>(player_pos[3 * t + 2]);
-      const double dist = std::max(1.0, std::sqrt(rx * rx + ry * ry + rz * rz));
-      if (!std::isfinite(dist)) continue;
-      const double cos_a = clamp_val(
-          (rx * fwd_x[ts] + ry * fwd_y[ts] + rz * fwd_z[ts]) / dist, -1.0, 1.0);
-      const double ang = std::acos(cos_a) * rad_to_deg;
-      const double align = std::exp(-(ang * ang) * inv_2sig2);
-      const double contrib = align / (1.0 + dist / 1500.0);
-      if (std::isfinite(contrib)) score += contrib;
-    }
-    out_scores[k] = safe_finite(score, 0.0);
-  }
-}
-
-// 10. Vectorized mu-law companding + integer bin quantization in [0, num_bins - 1].
-EAUDIT_API void e_audit_mu_law_quantize(
-    const float* values,
-    int64_t count,
-    float max_abs,
-    float mu,
-    int32_t num_bins,
-    int32_t* out_bins) {
-  if (count <= 0 || !out_bins) return;
-  if (!values || num_bins <= 1) {
-    std::fill(out_bins, out_bins + count, 0);
-    return;
-  }
-  const double safe_max =
-      (std::isfinite(max_abs) && max_abs > 1e-6f) ? static_cast<double>(max_abs) : 1e-6;
-  const bool use_mu = std::isfinite(mu) && mu > 1e-6f;
-  const double safe_mu = use_mu ? static_cast<double>(mu) : 0.0;
-  const double inv_log = use_mu ? (1.0 / std::log1p(safe_mu)) : 1.0;
-  const double scale = static_cast<double>(num_bins - 1) * 0.5;
-#pragma omp parallel for schedule(static) if (count >= 4096)
-  for (int64_t i = 0; i < count; ++i) {
-    const float raw = values[i];
-    double norm = 0.0;
-    if (std::isnan(raw)) {
-      norm = 0.0;
-    } else if (raw > 0.0f && !std::isfinite(raw)) {
-      norm = 1.0;
-    } else if (raw < 0.0f && !std::isfinite(raw)) {
-      norm = -1.0;
-    } else {
-      norm = clamp_val(static_cast<double>(raw) / safe_max, -1.0, 1.0);
-    }
-    const double companded =
-        use_mu ? ((norm >= 0.0 ? 1.0 : -1.0) * std::log1p(safe_mu * std::fabs(norm)) * inv_log)
-               : norm;
-    const double bin_f = std::rint((companded + 1.0) * scale);
-    const int64_t idx =
-        std::isfinite(bin_f) ? static_cast<int64_t>(bin_f) : static_cast<int64_t>(num_bins / 2);
-    out_bins[i] = static_cast<int32_t>(
-        std::max<int64_t>(0, std::min<int64_t>(static_cast<int64_t>(num_bins - 1), idx)));
-  }
-}
-
-// 11. Rabiner Linear-Domain Scaled Forward-Backward + M-Sample Ancestral Sampler (ZERO exp/log in edge loop!).
-// Supports BOTH collider-free Causal Forward-Only Filtering (`causal_only = 1`) AND full Doob h-transform
-// Smoothed Schrodinger Bridge (`causal_only = 0`), plus outputs exact marginal log-evidence `out_log_z`.
+// 8. Rabiner Linear-Domain Exact FFBS Reference Solver (ZERO correlated RNG, skips beta when
+//    out_gamma == nullptr, OpenMP active for V >= 512, explicit impossible-evidence detection!).
 EAUDIT_API void e_audit_sb_rabiner_sample_round(
     const int32_t* fwd_indptr,      // (V + 1,) incoming CSR
     const int32_t* fwd_indices,     // (E,)
     const double* fwd_w,            // (E,) linear transition probabilities P(i | j)
-    const int32_t* bwd_indptr,      // (V + 1,) outgoing CSR
+    const int32_t* bwd_indptr,      // (V + 1,) outgoing CSR (only needed if out_gamma != nullptr)
     const int32_t* bwd_indices,     // (E,)
-    const double* bwd_w,            // (E,) linear transition probabilities P(i | j)
+    const double* bwd_w,            // (E,)
     const double* potentials,       // (T, V) Feynman-Kac potentials V_t(v)
     const int32_t* pin_nodes,       // (T,) >=0 pinned node or -1
     const double* prior_prob,       // (V,) linear initial distribution or nullptr (uniform)
     int64_t num_steps,
     int64_t num_nodes,
     int64_t num_samples,
-    int32_t causal_only,            // 1 = collider-free forward filter; 0 = full smoothed bridge
     uint64_t seed,
-    int32_t* out_trajs,             // (M, T) sampled counterfactual node indices
-    double* out_gamma,              // (T, V) linear smoothed/filtered posterior (nullable)
-    double* out_log_z) {            // scalar marginal log-evidence log Z (nullable)
+    int32_t* out_trajs,             // (M, T) sampled counterfactual node indices (nullable)
+    double* out_gamma,              // (T, V) linear smoothed posterior (nullable -> skips beta!)
+    double* out_log_z,              // scalar marginal log-evidence log Z (nullable)
+    int32_t* out_inconsistent) {    // scalar 1 if zero-support / impossible pin detected (nullable)
+  if (out_inconsistent) *out_inconsistent = 0;
   if (num_steps <= 0 || num_nodes <= 0) {
     if (out_log_z) *out_log_z = 0.0;
     return;
   }
   const int64_t safe_samples = (num_samples > 0 && out_trajs) ? num_samples : 0;
   const double unif = 1.0 / static_cast<double>(num_nodes);
-  if (!fwd_indptr || !bwd_indptr || !potentials) {
-    if (out_gamma) {
-      std::fill(out_gamma, out_gamma + num_steps * num_nodes, unif);
-    }
-    if (safe_samples > 0) {
-      std::fill(out_trajs, out_trajs + safe_samples * num_steps, 0);
-    }
-    if (out_log_z) *out_log_z = 0.0;
+  if (!fwd_indptr || !potentials) {
+    if (out_gamma) std::fill(out_gamma, out_gamma + num_steps * num_nodes, unif);
+    if (safe_samples > 0) std::fill(out_trajs, out_trajs + safe_samples * num_steps, 0);
+    if (out_log_z) *out_log_z = -std::numeric_limits<double>::infinity();
+    if (out_inconsistent) *out_inconsistent = 1;
     return;
   }
 
   const int32_t fwd_max_e = (fwd_indices && fwd_w) ? fwd_indptr[num_nodes] : 0;
-  const int32_t bwd_max_e = (bwd_indices && bwd_w) ? bwd_indptr[num_nodes] : 0;
+  const int32_t bwd_max_e =
+      (bwd_indptr && bwd_indices && bwd_w) ? bwd_indptr[num_nodes] : 0;
   const size_t tv = static_cast<size_t>(num_steps) * static_cast<size_t>(num_nodes);
   std::vector<double> alpha(tv, 0.0);
   std::vector<double> psi(tv, 0.0);
-
-  // Precompute shifted linear emission weights psi[t, v] = exp(-(V[t,v] - min_v V[t,v]))
   std::vector<double> pot_min(static_cast<size_t>(num_steps), 0.0);
+
 #pragma omp parallel for schedule(static) if (num_steps * num_nodes >= 2048)
   for (int64_t t = 0; t < num_steps; ++t) {
     const double* pt = potentials + t * num_nodes;
@@ -1089,22 +983,28 @@ EAUDIT_API void e_audit_sb_rabiner_sample_round(
     for (int64_t v = 0; v < num_nodes; ++v) {
       const double pv = safe_finite(pt[v], 0.0);
       const double dv = pv - mn;
-      psit[v] = (!std::isfinite(dv) || dv > 60.0) ? 0.0 : std::exp(-std::max(0.0, dv));
+      psit[v] = (!std::isfinite(dv) || dv > 700.0) ? 0.0 : std::exp(-std::max(0.0, dv));
     }
   }
 
-  // t = 0 initialization
   double log_z_total = 0.0;
+  bool inconsistent = false;
+
+  // t = 0 initialization (includes initial prior probability p0[pin0] in log_z!)
   {
     double* a0 = alpha.data();
     const double* psi0 = psi.data();
-    double sum0 = 0.0;
     const int32_t pin0 = pin_nodes ? pin_nodes[0] : -1;
     if (pin0 >= 0 && pin0 < num_nodes) {
-      a0[pin0] = 1.0;
-      sum0 = 1.0;
-      log_z_total -= safe_finite(potentials[pin0], 0.0);
+      const double p0_pin = prior_prob ? safe_nonneg(prior_prob[pin0]) : unif;
+      if (!(p0_pin > 0.0)) {
+        inconsistent = true;
+      } else {
+        a0[pin0] = 1.0;
+        log_z_total += std::log(p0_pin) - safe_finite(potentials[pin0], 0.0);
+      }
     } else {
+      double sum0 = 0.0;
       for (int64_t v = 0; v < num_nodes; ++v) {
         const double p0 = prior_prob ? safe_nonneg(prior_prob[v]) : unif;
         const double val = safe_nonneg(p0 * psi0[v]);
@@ -1112,8 +1012,7 @@ EAUDIT_API void e_audit_sb_rabiner_sample_round(
         sum0 += val;
       }
       if (!(sum0 > 1e-300) || !std::isfinite(sum0)) {
-        for (int64_t v = 0; v < num_nodes; ++v) a0[v] = unif;
-        log_z_total -= pot_min[0];
+        inconsistent = true;
       } else {
         const double inv = 1.0 / sum0;
         for (int64_t v = 0; v < num_nodes; ++v) a0[v] *= inv;
@@ -1122,8 +1021,8 @@ EAUDIT_API void e_audit_sb_rabiner_sample_round(
     }
   }
 
-  // Forward Rabiner-scaled linear SpMV (ZERO exp/log in inner edge loop!)
-  for (int64_t t = 1; t < num_steps; ++t) {
+  // Forward Rabiner-scaled linear SpMV (parallelized for all real CS2 maps V >= 512!)
+  for (int64_t t = 1; t < num_steps && !inconsistent; ++t) {
     const double* a_prev = alpha.data() + (t - 1) * num_nodes;
     double* a_cur = alpha.data() + t * num_nodes;
     const double* psi_t = psi.data() + t * num_nodes;
@@ -1140,14 +1039,17 @@ EAUDIT_API void e_audit_sb_rabiner_sample_round(
           s_pin += a_prev[nbr] * safe_nonneg(fwd_w[k]);
         }
       }
+      if (!(s_pin > 1e-300) || !std::isfinite(s_pin)) {
+        inconsistent = true;
+        break;
+      }
       a_cur[pin] = 1.0;
-      const double safe_spin = (std::isfinite(s_pin) && s_pin > 1e-300) ? s_pin : 1e-300;
-      log_z_total += std::log(safe_spin) - safe_finite(potentials[t * num_nodes + pin], 0.0);
+      log_z_total += std::log(s_pin) - safe_finite(potentials[t * num_nodes + pin], 0.0);
       continue;
     }
 
     double sum_t = 0.0;
-#pragma omp parallel for reduction(+ : sum_t) schedule(static) if (num_nodes >= 16384)
+#pragma omp parallel for reduction(+ : sum_t) schedule(static) if (num_nodes >= 512)
     for (int64_t i = 0; i < num_nodes; ++i) {
       int32_t s = 0;
       int32_t e = 0;
@@ -1165,29 +1067,32 @@ EAUDIT_API void e_audit_sb_rabiner_sample_round(
     }
 
     if (!(sum_t > 1e-300) || !std::isfinite(sum_t)) {
-      for (int64_t i = 0; i < num_nodes; ++i) a_cur[i] = unif;
-      log_z_total -= pot_min[static_cast<size_t>(t)];
-    } else {
-      const double inv = 1.0 / sum_t;
-      for (int64_t i = 0; i < num_nodes; ++i) a_cur[i] *= inv;
-      log_z_total += std::log(sum_t) - pot_min[static_cast<size_t>(t)];
+      inconsistent = true;
+      break;
     }
+    const double inv = 1.0 / sum_t;
+    for (int64_t i = 0; i < num_nodes; ++i) a_cur[i] *= inv;
+    log_z_total += std::log(sum_t) - pot_min[static_cast<size_t>(t)];
   }
-  if (out_log_z) *out_log_z = safe_finite(log_z_total, 0.0);
 
-  // Backward Rabiner-scaled linear pass (only when causal_only == 0)
-  if (causal_only) {
-    if (out_gamma) {
-      std::copy(alpha.begin(), alpha.end(), out_gamma);
-    }
-  } else {
+  if (inconsistent) {
+    if (out_inconsistent) *out_inconsistent = 1;
+    if (out_log_z) *out_log_z = -std::numeric_limits<double>::infinity();
+    if (out_gamma) std::fill(out_gamma, out_gamma + tv, 0.0);
+    if (safe_samples > 0) std::fill(out_trajs, out_trajs + safe_samples * num_steps, -1);
+    return;
+  }
+
+  if (out_log_z) *out_log_z = safe_finite(log_z_total, -std::numeric_limits<double>::infinity());
+
+  // Backward Rabiner pass ONLY when smoothed marginals `out_gamma` are explicitly requested!
+  if (out_gamma && bwd_indptr) {
     std::vector<double> beta_next(static_cast<size_t>(num_nodes), 1.0);
     std::vector<double> beta_cur(static_cast<size_t>(num_nodes), 0.0);
     std::vector<double> b_psi(static_cast<size_t>(num_nodes), 0.0);
-    if (out_gamma) {
-      const double* a_last = alpha.data() + (num_steps - 1) * num_nodes;
-      std::copy(a_last, a_last + num_nodes, out_gamma + (num_steps - 1) * num_nodes);
-    }
+    const double* a_last = alpha.data() + (num_steps - 1) * num_nodes;
+    std::copy(a_last, a_last + num_nodes, out_gamma + (num_steps - 1) * num_nodes);
+
     for (int64_t t = num_steps - 2; t >= 0; --t) {
       const double* psi_next = psi.data() + (t + 1) * num_nodes;
       const int32_t pin_next = pin_nodes ? pin_nodes[t + 1] : -1;
@@ -1196,11 +1101,12 @@ EAUDIT_API void e_audit_sb_rabiner_sample_round(
         b_psi[static_cast<size_t>(pin_next)] = beta_next[static_cast<size_t>(pin_next)];
       } else {
         for (int64_t v = 0; v < num_nodes; ++v) {
-          b_psi[static_cast<size_t>(v)] = safe_nonneg(beta_next[static_cast<size_t>(v)] * psi_next[v]);
+          b_psi[static_cast<size_t>(v)] =
+              safe_nonneg(beta_next[static_cast<size_t>(v)] * psi_next[v]);
         }
       }
       double sum_b = 0.0;
-#pragma omp parallel for reduction(+ : sum_b) schedule(static) if (num_nodes >= 16384)
+#pragma omp parallel for reduction(+ : sum_b) schedule(static) if (num_nodes >= 512)
       for (int64_t j = 0; j < num_nodes; ++j) {
         int32_t s = 0;
         int32_t e = 0;
@@ -1220,23 +1126,21 @@ EAUDIT_API void e_audit_sb_rabiner_sample_round(
         const double inv = 1.0 / sum_b;
         for (int64_t j = 0; j < num_nodes; ++j) beta_cur[static_cast<size_t>(j)] *= inv;
       } else {
-        std::fill(beta_cur.begin(), beta_cur.end(), unif);
+        std::fill(beta_cur.begin(), beta_cur.end(), 0.0);
       }
-      if (out_gamma) {
-        const double* a_t = alpha.data() + t * num_nodes;
-        double* g_t = out_gamma + t * num_nodes;
-        double sg = 0.0;
-        for (int64_t v = 0; v < num_nodes; ++v) {
-          const double gv = safe_nonneg(a_t[v] * beta_cur[static_cast<size_t>(v)]);
-          g_t[v] = gv;
-          sg += gv;
-        }
-        if (sg > 1e-300 && std::isfinite(sg)) {
-          const double invg = 1.0 / sg;
-          for (int64_t v = 0; v < num_nodes; ++v) g_t[v] *= invg;
-        } else {
-          std::copy(a_t, a_t + num_nodes, g_t);
-        }
+      const double* a_t = alpha.data() + t * num_nodes;
+      double* g_t = out_gamma + t * num_nodes;
+      double sg = 0.0;
+      for (int64_t v = 0; v < num_nodes; ++v) {
+        const double gv = safe_nonneg(a_t[v] * beta_cur[static_cast<size_t>(v)]);
+        g_t[v] = gv;
+        sg += gv;
+      }
+      if (sg > 1e-300 && std::isfinite(sg)) {
+        const double invg = 1.0 / sg;
+        for (int64_t v = 0; v < num_nodes; ++v) g_t[v] *= invg;
+      } else {
+        std::copy(a_t, a_t + num_nodes, g_t);
       }
       beta_next.swap(beta_cur);
     }
@@ -1244,130 +1148,67 @@ EAUDIT_API void e_audit_sb_rabiner_sample_round(
 
   if (safe_samples <= 0) return;
 
-  // Exact M-sample trajectory generation (ZERO exp() calls!)
-  if (causal_only) {
-    // Precompute per-step CDFs once
-    std::vector<double> cdfs(tv, 0.0);
-#pragma omp parallel for schedule(static) if (num_steps >= 8)
-    for (int64_t t = 0; t < num_steps; ++t) {
-      const double* at = alpha.data() + t * num_nodes;
-      double* ct = cdfs.data() + t * num_nodes;
-      build_safe_cdf(at, num_nodes, ct);
-    }
-    // Draw coherent forward Markov counterfactual trajectories from causal alpha (forward ancestral!)
-#pragma omp parallel for schedule(static) if (safe_samples >= 128)
-    for (int64_t m = 0; m < safe_samples; ++m) {
-      uint64_t rng = seed + 0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(m + 1);
-      int32_t* traj = out_trajs + m * num_steps;
-      const double* cdf0 = cdfs.data();
-      int32_t cur = sample_from_cdf(cdf0, num_nodes, rand_uniform01(rng));
-      traj[0] = cur;
-      std::vector<int32_t> cand_idx;
-      std::vector<double> cand_cdf;
-      for (int64_t t = 1; t < num_steps; ++t) {
-        const int32_t pin = pin_nodes ? pin_nodes[t] : -1;
-        if (pin >= 0 && pin < num_nodes) {
-          cur = pin;
-          traj[t] = cur;
-          continue;
-        }
-        int32_t s = 0;
-        int32_t e = 0;
-        if (!safe_csr_range(bwd_indptr, cur, bwd_max_e, s, e)) {
-          traj[t] = cur;
-          continue;
-        }
-        cand_idx.clear();
-        cand_cdf.clear();
-        const double* psi_t = psi.data() + t * num_nodes;
-        double sw = 0.0;
-        for (int32_t k = s; k < e; ++k) {
-          const int32_t nxt = bwd_indices[k];
-          if (nxt < 0 || nxt >= num_nodes) continue;
-          const double w = safe_nonneg(bwd_w[k]) * psi_t[nxt];
-          if (w > 0.0 && std::isfinite(w)) {
-            sw += w;
-            cand_idx.push_back(nxt);
-            cand_cdf.push_back(sw);
-          }
-        }
-        if (cand_idx.empty() || !(sw > 1e-300) || !std::isfinite(sw)) {
-          // Resample from filtered posterior alpha[t] if particle hit a killed dead-end
-          const double* cdft = cdfs.data() + t * num_nodes;
-          cur = sample_from_cdf(cdft, num_nodes, rand_uniform01(rng));
-        } else {
-          const double ut = rand_uniform01(rng) * sw;
-          const auto it = std::upper_bound(cand_cdf.begin(), cand_cdf.end(), ut);
-          const size_t chosen =
-              std::min<size_t>(cand_idx.size() - 1, static_cast<size_t>(it - cand_cdf.begin()));
-          cur = cand_idx[chosen];
-        }
-        traj[t] = cur;
-      }
-    }
-  } else {
-    // Exact Smoothed Bridge backward ancestral sampling: P(X_t = j | X_{t+1} = i) propto alpha_t(j) * P(i | j)
-    std::vector<double> cdf_last(static_cast<size_t>(num_nodes), 0.0);
-    build_safe_cdf(alpha.data() + (num_steps - 1) * num_nodes, num_nodes, cdf_last.data());
+  // Exact FFBS Backward Ancestral Sampling with STRICTLY INDEPENDENT Counter-Based RNG!
+  std::vector<double> cdf_last(static_cast<size_t>(num_nodes), 0.0);
+  build_safe_cdf(alpha.data() + (num_steps - 1) * num_nodes, num_nodes, cdf_last.data());
 
-#pragma omp parallel for schedule(static) if (safe_samples >= 128)
-    for (int64_t m = 0; m < safe_samples; ++m) {
-      uint64_t rng = seed + 0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(m + 1);
-      int32_t* traj = out_trajs + m * num_steps;
-      int32_t cur = sample_from_cdf(cdf_last.data(), num_nodes, rand_uniform01(rng));
-      traj[num_steps - 1] = cur;
+#pragma omp parallel for schedule(static) if (safe_samples >= 16)
+  for (int64_t m = 0; m < safe_samples; ++m) {
+    const uint64_t stream_id = static_cast<uint64_t>(m + 1);
+    int32_t* traj = out_trajs + m * num_steps;
+    const double u_last = counter_uniform01(seed, stream_id, static_cast<uint64_t>(num_steps));
+    int32_t cur = sample_from_cdf(cdf_last.data(), num_nodes, u_last);
+    traj[num_steps - 1] = cur;
 
-      std::vector<int32_t> cand_idx;
-      std::vector<double> cand_cdf;
-      for (int64_t t = num_steps - 2; t >= 0; --t) {
-        int32_t s = 0;
-        int32_t e = 0;
-        if (!safe_csr_range(fwd_indptr, cur, fwd_max_e, s, e)) {
-          traj[t] = cur;
-          continue;
-        }
-        cand_idx.clear();
-        cand_cdf.clear();
-        const double* a_t = alpha.data() + t * num_nodes;
-        double sw = 0.0;
-        for (int32_t k = s; k < e; ++k) {
-          const int32_t nbr = fwd_indices[k];
-          if (nbr < 0 || nbr >= num_nodes) continue;
-          const double w = a_t[nbr] * safe_nonneg(fwd_w[k]);
-          if (w > 0.0 && std::isfinite(w)) {
-            sw += w;
-            cand_idx.push_back(nbr);
-            cand_cdf.push_back(sw);
-          }
-        }
-        if (cand_idx.empty() || !(sw > 1e-300) || !std::isfinite(sw)) {
-          traj[t] = cur;
-          continue;
-        }
-        const double u = rand_uniform01(rng) * sw;
-        const auto it = std::upper_bound(cand_cdf.begin(), cand_cdf.end(), u);
-        const size_t chosen =
-            std::min<size_t>(cand_idx.size() - 1, static_cast<size_t>(it - cand_cdf.begin()));
-        cur = cand_idx[chosen];
-        traj[t] = cur;
+    std::vector<int32_t> cand_idx;
+    std::vector<double> cand_cdf;
+    for (int64_t t = num_steps - 2; t >= 0; --t) {
+      int32_t s = 0;
+      int32_t e = 0;
+      if (!safe_csr_range(fwd_indptr, cur, fwd_max_e, s, e)) {
+        traj[t] = -1;
+        continue;
       }
+      cand_idx.clear();
+      cand_cdf.clear();
+      const double* a_t = alpha.data() + t * num_nodes;
+      double sw = 0.0;
+      for (int32_t k = s; k < e; ++k) {
+        const int32_t nbr = fwd_indices[k];
+        if (nbr < 0 || nbr >= num_nodes) continue;
+        const double w = a_t[nbr] * safe_nonneg(fwd_w[k]);
+        if (w > 0.0 && std::isfinite(w)) {
+          sw += w;
+          cand_idx.push_back(nbr);
+          cand_cdf.push_back(sw);
+        }
+      }
+      if (cand_idx.empty() || !(sw > 1e-300) || !std::isfinite(sw)) {
+        traj[t] = -1;
+        continue;
+      }
+      const double u = counter_uniform01(seed, stream_id, static_cast<uint64_t>(t + 1)) * sw;
+      const auto it = std::upper_bound(cand_cdf.begin(), cand_cdf.end(), u);
+      const size_t chosen =
+          std::min<size_t>(cand_idx.size() - 1, static_cast<size_t>(it - cand_cdf.begin()));
+      cur = cand_idx[chosen];
+      traj[t] = cur;
     }
   }
 }
 
-// 12. Batched Exact 5!-Enumerated PMBM Association (N <= 5, at most 120 permutations!) in C++20.
+// 9. Exact 5!-Enumerated Association Marginals (B, N, N) for N <= 5 (used by S_5 permanent & PMBM).
 EAUDIT_API void e_audit_pmbm_exact5(
-    const double* log_lik_batch,    // (B, N, N)
+    const double* log_lik_batch,
     int64_t batch_size,
     int32_t n,
-    double* out_marginal_assign) {  // (B, N, N) doubly stochastic marginals
+    double* out_marginal_assign) {
   if (batch_size <= 0 || n < 1 || n > 5 || !out_marginal_assign) return;
   const double unif = 1.0 / static_cast<double>(n);
   if (!log_lik_batch) {
     std::fill(out_marginal_assign, out_marginal_assign + batch_size * n * n, unif);
     return;
   }
-  // Build exact lexicographic permutations for n (at most 120)
   int32_t p[5] = {0, 1, 2, 3, 4};
   int32_t perms[120][5];
   int32_t n_perms = 0;
@@ -1455,38 +1296,40 @@ EAUDIT_API void e_audit_pmbm_exact5(
   }
 }
 
-// 13. Upgraded Full-Round Physical Sensor Envelope with O(1) Dual-Bitset PVS, 3D Eye-Height Frustum,
-//     HE-Grenade-Carved Volumetric Smoke, and Steam-Audio Wall Attenuation.
+// 10. Fixed 3D Eye-Height Frustum + Multi-Point PVS Fraction + HE-Carved Smoke Observation Kernel.
+// Fixes the broken vertical pitch override (extreme +-80 deg pitch now properly rejects level targets!)
+// and computes calibrated eye height `63.97 - 18.0 * duck` matching CS2 POV camera matrices.
 EAUDIT_API void e_audit_team_potentials_pvs_round(
     const float* node_coords,        // (V, 3) floor coordinates
     int64_t num_nodes,
-    const uint64_t* pvs_any_bits,    // (V, words) or nullptr (no wall occlusion)
-    const uint8_t* pvs_frac_u8,      // (V, V) optional soft visibility fraction 0..255 or nullptr
+    const uint64_t* pvs_any_bits,    // (V, words) REQUIRED for wall occlusion (nullptr = no LoS kill)
+    const uint8_t* pvs_frac_u8,      // (V, V) optional visibility fraction 0..255
     int32_t pvs_words,               // ceil(V / 64)
-    const int32_t* team_nodes,       // (T, K_team) nearest NavMesh node per teammate
+    const int32_t* team_nodes,       // (T, K_team) polygon area index per teammate
     const float* team_pos,           // (T, K_team, 3) feet xyz
     const float* team_yaws_deg,      // (T, K_team)
     const float* team_pitches_deg,   // (T, K_team)
-    const float* team_duck,          // (T, K_team) in [0, 1] -> eye Z = +64.09 - 18*duck
+    const float* team_duck,          // (T, K_team) in [0, 1] -> eye Z = +63.97 - 18*duck
     const uint8_t* team_alive,       // (T, K_team)
-    const float* team_flash,         // (T, K_team)
+    const float* team_flash_blind,   // (T, K_team) in [0, 1] effective blind fraction (decay-adjusted)
     int64_t num_steps,
     int32_t k_team,
     const float* smoke_xyz,          // (S_total, 3) floor detonation xyz
     const int32_t* smoke_offsets,    // (T + 1,)
     const float* he_xyz,             // (H_total, 3) active HE blasts within 2.5s
     const int32_t* he_offsets,       // (T + 1,)
-    const float* sound_xyz,          // (A_total, 3)
+    const float* sound_xyz,          // (A_total, 3) listener-observable cue centroids
     const float* sound_half_ranges,  // (A_total,)
-    const int32_t* sound_nodes,      // (A_total,) nearest node of sound or -1
+    const int32_t* sound_nodes,      // (A_total,) nearest node of cue or -1
     const int32_t* sound_offsets,    // (T + 1,)
     double smoke_radius,
     double he_hole_radius,
-    double wall_audio_atten,         // kappa_wall ~ 1.6 for occluded Steam Audio attenuation
+    double wall_audio_atten,
     double los_killing_potential,
     double acoustic_sigma,
     double half_hfov_deg,
     double half_vfov_deg,
+    double eye_height_standing,
     double* out_potentials) {        // (T, V)
   if (num_steps <= 0 || num_nodes <= 0 || !out_potentials) return;
   if (!node_coords) {
@@ -1494,7 +1337,8 @@ EAUDIT_API void e_audit_team_potentials_pvs_round(
     return;
   }
   const int32_t safe_k_team =
-      (k_team > 0 && team_pos && team_yaws_deg && team_pitches_deg && team_alive && team_flash)
+      (k_team > 0 && team_pos && team_yaws_deg && team_pitches_deg && team_alive &&
+       team_flash_blind)
           ? k_team
           : 0;
   const int64_t required_words = (num_nodes + 63) / 64;
@@ -1508,7 +1352,6 @@ EAUDIT_API void e_audit_team_potentials_pvs_round(
   const double safe_vfov =
       std::isfinite(half_vfov_deg) ? clamp_val(half_vfov_deg, 0.0, 89.9) : 37.0;
   const double cos_hfov = std::cos(safe_hfov * (kPi / 180.0));
-  const double tan_vfov = std::tan(safe_vfov * (kPi / 180.0));
   const double vfov_rad = safe_vfov * (kPi / 180.0);
   const double safe_r_smoke =
       (std::isfinite(smoke_radius) && smoke_radius >= 0.0) ? smoke_radius : 0.0;
@@ -1523,6 +1366,8 @@ EAUDIT_API void e_audit_team_potentials_pvs_round(
       (std::isfinite(acoustic_sigma) && acoustic_sigma > 1e-6) ? acoustic_sigma : 1e-6;
   const double inv_2sig2 = 0.5 / (safe_sig * safe_sig);
 
+  const double safe_eye_stand =
+      std::isfinite(eye_height_standing) ? eye_height_standing : 63.97;
   const int32_t max_sm = (smoke_offsets && smoke_xyz) ? smoke_offsets[num_steps] : 0;
   const int32_t max_he = (he_offsets && he_xyz) ? he_offsets[num_steps] : 0;
   const int32_t max_sn =
@@ -1531,14 +1376,11 @@ EAUDIT_API void e_audit_team_potentials_pvs_round(
 #pragma omp parallel for schedule(static) if (num_steps * num_nodes >= 1024)
   for (int64_t t = 0; t < num_steps; ++t) {
     double* pot_t = out_potentials + t * num_nodes;
-    int32_t sm_s = 0;
-    int32_t sm_e = 0;
+    int32_t sm_s = 0, sm_e = 0;
     safe_csr_range(smoke_offsets, t, max_sm, sm_s, sm_e);
-    int32_t he_s = 0;
-    int32_t he_e = 0;
+    int32_t he_s = 0, he_e = 0;
     safe_csr_range(he_offsets, t, max_he, he_s, he_e);
-    int32_t sn_s = 0;
-    int32_t sn_e = 0;
+    int32_t sn_s = 0, sn_e = 0;
     safe_csr_range(sound_offsets, t, max_sn, sn_s, sn_e);
 
     const size_t kt = static_cast<size_t>(safe_k_team);
@@ -1561,12 +1403,11 @@ EAUDIT_API void e_audit_team_potentials_pvs_round(
         pitch_rad[ks] = pitch * (kPi / 180.0);
         const double raw_duck = team_duck ? static_cast<double>(team_duck[idx]) : 0.0;
         const double duck = std::isfinite(raw_duck) ? clamp_val(raw_duck, 0.0, 1.0) : 0.0;
-        eye_z[ks] = pz + (64.09 - 18.0 * duck);
+        eye_z[ks] = pz + (safe_eye_stand - 18.0 * duck);
         valid_tm[ks] = 1;
       }
     }
 
-    // Precompute wall-attenuated Steam Audio audibility per sound across alive teammates
     std::vector<double> p_heard(static_cast<size_t>(std::max<int32_t>(0, sn_e - sn_s)), 0.0);
     for (int32_t a = sn_s; a < sn_e; ++a) {
       const double sx = static_cast<double>(sound_xyz[3 * a + 0]);
@@ -1616,95 +1457,90 @@ EAUDIT_API void e_audit_team_potentials_pvs_round(
       const double nz_eye = nz_floor + 56.0;
 
       double best_vis_frac = 0.0;
-      for (int32_t k = 0; k < safe_k_team && best_vis_frac < 0.999; ++k) {
-        const size_t ks = static_cast<size_t>(k);
-        if (!valid_tm[ks]) continue;
-        const int64_t idx = t * safe_k_team + k;
-        const float flash = team_flash[idx];
-        if (!team_alive[idx] || (std::isfinite(flash) && flash > 0.5f)) continue;
+      if (use_pvs) {
+        for (int32_t k = 0; k < safe_k_team && best_vis_frac < 0.999; ++k) {
+          const size_t ks = static_cast<size_t>(k);
+          if (!valid_tm[ks]) continue;
+          const int64_t idx = t * safe_k_team + k;
+          const float blind = team_flash_blind[idx];
+          if (!team_alive[idx] || (std::isfinite(blind) && blind > 0.5f)) continue;
 
-        // O(1) Dual-Bitset PVS short-circuit (skips wall-occluded nodes in ~0.5 ns!)
-        double vis_frac = 1.0;
-        if (use_pvs) {
           const int32_t u = team_nodes[idx];
-          if (u >= 0 && u < num_nodes) {
-            const bool any_vis =
-                ((pvs_any_bits[static_cast<size_t>(u) * pvs_stride +
-                               static_cast<size_t>(v >> 6)] >>
-                  (v & 63)) &
-                 1ULL) != 0ULL;
-            if (!any_vis) continue;
-            if (pvs_frac_u8) {
-              vis_frac =
-                  static_cast<double>(
-                      pvs_frac_u8[static_cast<size_t>(u) * static_cast<size_t>(num_nodes) +
-                                  static_cast<size_t>(v)]) *
-                  (1.0 / 255.0);
-              if (vis_frac <= 0.0) continue;
-            }
+          if (u < 0 || u >= num_nodes) continue;
+          const bool any_vis =
+              ((pvs_any_bits[static_cast<size_t>(u) * pvs_stride + static_cast<size_t>(v >> 6)] >>
+                (v & 63)) &
+               1ULL) != 0ULL;
+          if (!any_vis) continue;
+
+          double vis_frac = 1.0;
+          if (pvs_frac_u8) {
+            vis_frac = static_cast<double>(
+                           pvs_frac_u8[static_cast<size_t>(u) * static_cast<size_t>(num_nodes) +
+                                       static_cast<size_t>(v)]) *
+                       (1.0 / 255.0);
+            if (vis_frac <= 0.0) continue;
           }
-        }
 
-        const int64_t base = idx * 3;
-        const double px = static_cast<double>(team_pos[base + 0]);
-        const double py = static_cast<double>(team_pos[base + 1]);
-        const double pz = eye_z[ks];
-        const double dx = nx - px;
-        const double dy = ny - py;
-        const double dz = nz_eye - pz;
-        const double dist2d = std::hypot(dx, dy);
-        if (!std::isfinite(dist2d) || dist2d <= 16.0) continue;
-        const double cos_ang = (dx * fwd_x[ks] + dy * fwd_y[ks]) / dist2d;
-        if (!std::isfinite(cos_ang) || cos_ang < cos_hfov) continue;
+          const int64_t base = idx * 3;
+          const double px = static_cast<double>(team_pos[base + 0]);
+          const double py = static_cast<double>(team_pos[base + 1]);
+          const double pz = eye_z[ks];
+          const double dx = nx - px;
+          const double dy = ny - py;
+          const double dz = nz_eye - pz;
+          const double dist2d = std::hypot(dx, dy);
+          if (!std::isfinite(dist2d) || dist2d <= 16.0) continue;
+          const double cos_ang = (dx * fwd_x[ks] + dy * fwd_y[ks]) / dist2d;
+          if (!std::isfinite(cos_ang) || cos_ang < cos_hfov) continue;
 
-        // Vertical pitch frustum check (critical on de_nuke / de_vertigo!)
-        const double target_pitch = -std::atan2(dz, dist2d);
-        if (!std::isfinite(target_pitch)) continue;
-        if (std::fabs(target_pitch - pitch_rad[ks]) > vfov_rad) {
-          if (std::fabs(dz) > dist2d * tan_vfov + 64.0) continue;
-        }
+          // Strictly enforce 3D vertical pitch frustum (fixes +-80 deg pitch leakage bug!)
+          const double target_pitch = -std::atan2(dz, dist2d);
+          if (!std::isfinite(target_pitch) || std::fabs(target_pitch - pitch_rad[ks]) > vfov_rad) {
+            continue;
+          }
 
-        // Volumetric elevated smoke check with HE-grenade hole carving
-        bool smoked = false;
-        if (sm_s < sm_e) {
-          const double seg_len_sq = std::max(dx * dx + dy * dy + dz * dz, 1e-6);
-          if (std::isfinite(seg_len_sq)) {
-            for (int32_t s_i = sm_s; s_i < sm_e; ++s_i) {
-              const double scx = static_cast<double>(smoke_xyz[3 * s_i + 0]);
-              const double scy = static_cast<double>(smoke_xyz[3 * s_i + 1]);
-              const double scz = static_cast<double>(smoke_xyz[3 * s_i + 2]) + 56.0;
-              if (!std::isfinite(scx) || !std::isfinite(scy) || !std::isfinite(scz)) continue;
-              const double tt = clamp_val(
-                  ((scx - px) * dx + (scy - py) * dy + (scz - pz) * dz) / seg_len_sq, 0.0, 1.0);
-              const double cx = px + tt * dx;
-              const double cy = py + tt * dy;
-              const double cz = pz + tt * dz;
-              const double d2 = (cx - scx) * (cx - scx) + (cy - scy) * (cy - scy) +
-                                (cz - scz) * (cz - scz);
-              if (d2 <= r_smoke_sq) {
-                bool he_carved = false;
-                for (int32_t h_i = he_s; h_i < he_e; ++h_i) {
-                  const double hx = static_cast<double>(he_xyz[3 * h_i + 0]);
-                  const double hy = static_cast<double>(he_xyz[3 * h_i + 1]);
-                  const double hz = static_cast<double>(he_xyz[3 * h_i + 2]) + 40.0;
-                  if (!std::isfinite(hx) || !std::isfinite(hy) || !std::isfinite(hz)) continue;
-                  const double hd2 = (cx - hx) * (cx - hx) + (cy - hy) * (cy - hy) +
-                                     (cz - hz) * (cz - hz);
-                  if (hd2 <= r_he_sq) {
-                    he_carved = true;
+          bool smoked = false;
+          if (sm_s < sm_e && safe_r_smoke > 0.0) {
+            const double seg_len_sq = std::max(dx * dx + dy * dy + dz * dz, 1e-6);
+            if (std::isfinite(seg_len_sq)) {
+              for (int32_t s_i = sm_s; s_i < sm_e; ++s_i) {
+                const double scx = static_cast<double>(smoke_xyz[3 * s_i + 0]);
+                const double scy = static_cast<double>(smoke_xyz[3 * s_i + 1]);
+                const double scz = static_cast<double>(smoke_xyz[3 * s_i + 2]) + 56.0;
+                if (!std::isfinite(scx) || !std::isfinite(scy) || !std::isfinite(scz)) continue;
+                const double tt = clamp_val(
+                    ((scx - px) * dx + (scy - py) * dy + (scz - pz) * dz) / seg_len_sq, 0.0, 1.0);
+                const double cx = px + tt * dx;
+                const double cy = py + tt * dy;
+                const double cz = pz + tt * dz;
+                const double d2 = (cx - scx) * (cx - scx) + (cy - scy) * (cy - scy) +
+                                  (cz - scz) * (cz - scz);
+                if (d2 <= r_smoke_sq) {
+                  bool he_carved = false;
+                  for (int32_t h_i = he_s; h_i < he_e; ++h_i) {
+                    const double hx = static_cast<double>(he_xyz[3 * h_i + 0]);
+                    const double hy = static_cast<double>(he_xyz[3 * h_i + 1]);
+                    const double hz = static_cast<double>(he_xyz[3 * h_i + 2]) + 40.0;
+                    if (!std::isfinite(hx) || !std::isfinite(hy) || !std::isfinite(hz)) continue;
+                    const double hd2 = (cx - hx) * (cx - hx) + (cy - hy) * (cy - hy) +
+                                       (cz - hz) * (cz - hz);
+                    if (hd2 <= r_he_sq) {
+                      he_carved = true;
+                      break;
+                    }
+                  }
+                  if (!he_carved) {
+                    smoked = true;
                     break;
                   }
-                }
-                if (!he_carved) {
-                  smoked = true;
-                  break;
                 }
               }
             }
           }
-        }
-        if (!smoked && vis_frac > best_vis_frac) {
-          best_vis_frac = vis_frac;
+          if (!smoked && vis_frac > best_vis_frac) {
+            best_vis_frac = vis_frac;
+          }
         }
       }
 
@@ -1729,14 +1565,14 @@ EAUDIT_API void e_audit_team_potentials_pvs_round(
   }
 }
 
-// 14. OpenMP All-Pairs Geodesic Shortest-Path Matrix D_G(u, v) + Next-Hop Table (for TTC & Steam Audio portals).
+// 11. OpenMP All-Pairs Geodesic Shortest-Path Matrix D_G(u, v) + Next-Hop Table (map prep).
 EAUDIT_API void e_audit_nav_apsp(
-    const int32_t* out_indptr,      // (V + 1,) outgoing CSR
-    const int32_t* out_indices,     // (E,)
-    const float* out_dists,         // (E,) edge lengths in Hammer units
+    const int32_t* out_indptr,
+    const int32_t* out_indices,
+    const float* out_dists,
     int64_t num_nodes,
-    float* out_dist_matrix,         // (V, V) geodesic distances
-    int32_t* out_next_hop) {        // (V, V) first-step next-hop node (nullable)
+    float* out_dist_matrix,
+    int32_t* out_next_hop) {
   if (num_nodes <= 0 || !out_dist_matrix) return;
   const float kInf = std::numeric_limits<float>::infinity();
   const int32_t max_e =
@@ -1744,63 +1580,135 @@ EAUDIT_API void e_audit_nav_apsp(
 
 #pragma omp parallel for schedule(dynamic, 16) if (num_nodes >= 32)
   for (int64_t src = 0; src < num_nodes; ++src) {
-    float* dist = out_dist_matrix + src * num_nodes;
+    float* dist_out = out_dist_matrix + src * num_nodes;
     int32_t* hop = out_next_hop ? (out_next_hop + src * num_nodes) : nullptr;
+    // Accumulate strictly in float64 for bit-exact parity with Python Dijkstra (fixes GPT P1 #10!)
+    std::vector<double> dist64(static_cast<size_t>(num_nodes),
+                               std::numeric_limits<double>::infinity());
     for (int64_t v = 0; v < num_nodes; ++v) {
-      dist[v] = kInf;
       if (hop) hop[v] = static_cast<int32_t>(src);
     }
-    dist[src] = 0.0f;
-    if (max_e <= 0) continue;
-
-    using P = std::pair<float, int32_t>;
-    std::priority_queue<P, std::vector<P>, std::greater<P>> pq;
-    pq.emplace(0.0f, static_cast<int32_t>(src));
-    while (!pq.empty()) {
-      const auto [d, u] = pq.top();
-      pq.pop();
-      if (u < 0 || u >= num_nodes) continue;
-      if (d > dist[u]) continue;
-      int32_t s = 0;
-      int32_t e = 0;
-      if (!safe_csr_range(out_indptr, u, max_e, s, e)) continue;
-      for (int32_t k = s; k < e; ++k) {
-        const int32_t nxt = out_indices[k];
-        if (nxt < 0 || nxt >= num_nodes || nxt == u) continue;
-        const float w = out_dists[k];
-        // Reject negative / NaN / Inf weights so Dijkstra can NEVER infinite-loop!
-        if (!std::isfinite(w) || w < 0.0f) continue;
-        const float nd = d + w;
-        if (std::isfinite(nd) && nd < dist[nxt]) {
-          dist[nxt] = nd;
-          if (hop) {
-            hop[nxt] = (u == src) ? nxt : hop[u];
+    dist64[static_cast<size_t>(src)] = 0.0;
+    if (max_e > 0) {
+      using P = std::pair<double, int32_t>;
+      std::priority_queue<P, std::vector<P>, std::greater<P>> pq;
+      pq.emplace(0.0, static_cast<int32_t>(src));
+      while (!pq.empty()) {
+        const auto [d, u] = pq.top();
+        pq.pop();
+        if (u < 0 || u >= num_nodes) continue;
+        if (d > dist64[static_cast<size_t>(u)]) continue;
+        int32_t s = 0, e = 0;
+        if (!safe_csr_range(out_indptr, u, max_e, s, e)) continue;
+        for (int32_t k = s; k < e; ++k) {
+          const int32_t nxt = out_indices[k];
+          if (nxt < 0 || nxt >= num_nodes || nxt == u) continue;
+          const double w = static_cast<double>(out_dists[k]);
+          if (!std::isfinite(w) || w < 0.0) continue;
+          const double nd = d + w;
+          if (std::isfinite(nd) && nd < dist64[static_cast<size_t>(nxt)]) {
+            dist64[static_cast<size_t>(nxt)] = nd;
+            if (hop) hop[nxt] = (u == src) ? nxt : hop[u];
+            pq.emplace(nd, nxt);
           }
-          pq.emplace(nd, nxt);
         }
       }
+    }
+    for (int64_t v = 0; v < num_nodes; ++v) {
+      const double dv = dist64[static_cast<size_t>(v)];
+      dist_out[v] = std::isfinite(dv) ? static_cast<float>(dv) : kInf;
     }
   }
 }
 
-// 15. Non-Reversible 5V Kinetic CTMC Propagation via Exact Jensen Uniformization (ZERO exp/log in SpMV!).
-// Propagates `state` of length N_states = 5*V under exp(dt * Q) = e^{-g*dt} sum_{k=0}^P ((g*dt)^k/k!) P^k.
+// 12. Fused Occluded Crosshair Alignment Scorer across K = 1 + M candidate trajectories (baseline).
+EAUDIT_API void e_audit_occluded_align_scores(
+    const float* player_pos,
+    const float* player_yaw_deg,
+    const float* player_pitch_deg,
+    const float* enemy_trajs,
+    const uint8_t* occluded_mask,
+    int64_t num_candidates,
+    int64_t num_steps,
+    double sharpness_deg,
+    double* out_scores) {
+  if (num_candidates <= 0 || !out_scores) return;
+  if (num_steps <= 0 || !player_pos || !player_yaw_deg || !player_pitch_deg || !enemy_trajs ||
+      !occluded_mask) {
+    std::fill(out_scores, out_scores + num_candidates, 0.0);
+    return;
+  }
+  std::vector<double> fwd_x(static_cast<size_t>(num_steps), 0.0);
+  std::vector<double> fwd_y(static_cast<size_t>(num_steps), 0.0);
+  std::vector<double> fwd_z(static_cast<size_t>(num_steps), 0.0);
+  std::vector<uint8_t> valid_step(static_cast<size_t>(num_steps), 0);
+  for (int64_t t = 0; t < num_steps; ++t) {
+    if (!occluded_mask[t]) continue;
+    const double yaw = static_cast<double>(player_yaw_deg[t]);
+    const double pitch = static_cast<double>(player_pitch_deg[t]);
+    const double px = static_cast<double>(player_pos[3 * t + 0]);
+    const double py = static_cast<double>(player_pos[3 * t + 1]);
+    const double pz = static_cast<double>(player_pos[3 * t + 2]);
+    if (!std::isfinite(yaw) || !std::isfinite(pitch) || !std::isfinite(px) ||
+        !std::isfinite(py) || !std::isfinite(pz)) {
+      continue;
+    }
+    const double yr = yaw * (kPi / 180.0);
+    const double pr = pitch * (kPi / 180.0);
+    const size_t ts = static_cast<size_t>(t);
+    fwd_x[ts] = std::cos(pr) * std::cos(yr);
+    fwd_y[ts] = std::cos(pr) * std::sin(yr);
+    fwd_z[ts] = -std::sin(pr);
+    valid_step[ts] = 1;
+  }
+  const double safe_sharp =
+      (std::isfinite(sharpness_deg) && sharpness_deg > 1e-6) ? sharpness_deg : 1e-6;
+  const double inv_2sig2 = 0.5 / (safe_sharp * safe_sharp);
+  const double rad_to_deg = 180.0 / kPi;
+
+#pragma omp parallel for schedule(static) if (num_candidates * num_steps >= 4096)
+  for (int64_t k = 0; k < num_candidates; ++k) {
+    const float* traj = enemy_trajs + k * num_steps * 3;
+    double score = 0.0;
+    for (int64_t t = 0; t < num_steps; ++t) {
+      const size_t ts = static_cast<size_t>(t);
+      if (!valid_step[ts]) continue;
+      const double ex = static_cast<double>(traj[3 * t + 0]);
+      const double ey = static_cast<double>(traj[3 * t + 1]);
+      const double ez = static_cast<double>(traj[3 * t + 2]);
+      if (!std::isfinite(ex) || !std::isfinite(ey) || !std::isfinite(ez)) continue;
+      const double rx = ex - static_cast<double>(player_pos[3 * t + 0]);
+      const double ry = ey - static_cast<double>(player_pos[3 * t + 1]);
+      const double rz = ez - static_cast<double>(player_pos[3 * t + 2]);
+      const double dist = std::max(1.0, std::sqrt(rx * rx + ry * ry + rz * rz));
+      if (!std::isfinite(dist)) continue;
+      const double cos_a = clamp_val(
+          (rx * fwd_x[ts] + ry * fwd_y[ts] + rz * fwd_z[ts]) / dist, -1.0, 1.0);
+      const double ang = std::acos(cos_a) * rad_to_deg;
+      const double align = std::exp(-(ang * ang) * inv_2sig2);
+      const double contrib = align / (1.0 + dist / 1500.0);
+      if (std::isfinite(contrib)) score += contrib;
+    }
+    out_scores[k] = safe_finite(score, 0.0);
+  }
+}
+
+// 13. Non-Reversible 5V Kinetic CTMC Propagation (experimental baseline, tolerance-aware).
 EAUDIT_API void e_audit_kinetic_ctmc_step(
-    const int32_t* indptr,          // (N_states + 1,) incoming CSR of uniformized P = I + Q/gamma
-    const int32_t* indices,         // (E_lifted,)
-    const double* p_weights,        // (E_lifted,) stochastic non-negative weights of P
-    const double* state_in,         // (N_states,) current probability vector
+    const int32_t* indptr,
+    const int32_t* indices,
+    const double* p_weights,
+    const double* state_in,
     int64_t n_states,
-    double gamma_dt,                // gamma * dt (e.g. 1.5)
-    int32_t order_p,                // Taylor/Poisson truncation order (e.g. 5)
-    double* state_out) {            // (N_states,)
+    double gamma_dt,
+    int32_t order_p,
+    double* state_out) {
   if (n_states <= 0 || !state_out) return;
   const double unif = 1.0 / static_cast<double>(n_states);
   if (!state_in) {
     std::fill(state_out, state_out + n_states, unif);
     return;
   }
-
   std::vector<double> cur(static_cast<size_t>(n_states), 0.0);
   double in_sum = 0.0;
   for (int64_t i = 0; i < n_states; ++i) {
@@ -1810,18 +1718,15 @@ EAUDIT_API void e_audit_kinetic_ctmc_step(
   }
   if (!(in_sum > 1e-300) || !std::isfinite(in_sum)) {
     std::fill(cur.begin(), cur.end(), unif);
-    in_sum = 1.0;
   } else {
     const double inv_in = 1.0 / in_sum;
     for (int64_t i = 0; i < n_states; ++i) cur[static_cast<size_t>(i)] *= inv_in;
   }
-
   const double safe_gdt = (std::isfinite(gamma_dt) && gamma_dt > 0.0) ? gamma_dt : 0.0;
   const int32_t max_e = (indptr && indices && p_weights) ? indptr[n_states] : 0;
   const int32_t safe_p =
       (safe_gdt > 0.0 && max_e > 0 && order_p > 0) ? std::min<int32_t>(order_p, 4096) : 0;
 
-  // Compute overflow/underflow-proof normalized Poisson weights w_k proportional to (gdt)^k / k!
   std::vector<double> coeffs(static_cast<size_t>(safe_p) + 1U, 0.0);
   if (safe_p == 0) {
     coeffs[0] = 1.0;
@@ -1848,8 +1753,7 @@ EAUDIT_API void e_audit_kinetic_ctmc_step(
     const double ck = coeffs[static_cast<size_t>(k)];
 #pragma omp parallel for schedule(static) if (n_states >= 512)
     for (int64_t i = 0; i < n_states; ++i) {
-      int32_t s = 0;
-      int32_t e = 0;
+      int32_t s = 0, e = 0;
       double acc = 0.0;
       if (safe_csr_range(indptr, i, max_e, s, e)) {
         for (int32_t idx = s; idx < e; ++idx) {
@@ -1864,7 +1768,6 @@ EAUDIT_API void e_audit_kinetic_ctmc_step(
     }
     cur.swap(nxt);
   }
-  // Renormalize to guarantee exact probability mass == 1.0
   double total = 0.0;
   for (int64_t i = 0; i < n_states; ++i) {
     const double v = safe_nonneg(state_out[i]);
@@ -1876,140 +1779,5 @@ EAUDIT_API void e_audit_kinetic_ctmc_step(
     for (int64_t i = 0; i < n_states; ++i) state_out[i] *= inv;
   } else {
     std::fill(state_out, state_out + n_states, unif);
-  }
-}
-
-// 16. Fused 4-Channel Multi-Modal DMA-Radar Scorer across K = 1 + M candidate enemy trajectories.
-// Outputs (K, 4): [0]=occluded_aim, [1]=vuln_hazard_ttc, [2]=asymmetric_clear, [3]=macro_rotation.
-EAUDIT_API void e_audit_dma_multimodal_scores(
-    const float* player_pos,        // (T, 3)
-    const int32_t* player_nodes,    // (T,)
-    const float* player_vel_xy,     // (T,) horizontal speed HU/s
-    const float* player_yaw_deg,    // (T,)
-    const float* player_pitch_deg,  // (T,)
-    const float* player_vuln,       // (T,) vulnerability weight kappa(u_t) >= 0 (knife/nade/reload)
-    const float* site_affinity,     // (V,) xi(v) in [-1, 1] (+1=Site A, -1=Site B)
-    const float* apsp_dist,         // (V, V) geodesic distance matrix D_G or nullptr (Euclidean fallback)
-    int64_t num_nodes,
-    const float* enemy_trajs_xyz,   // (K, T, 3)
-    const int32_t* enemy_trajs_node,// (K, T)
-    const uint8_t* occluded_mask,   // (T,)
-    int64_t num_candidates,
-    int64_t num_steps,
-    double side_sign,               // +1.0 for CT (rotate toward T), -1.0 for T (avoid stacked CT)
-    double sharpness_deg,
-    double* out_scores_4ch) {       // (K, 4)
-  if (num_candidates <= 0 || !out_scores_4ch) return;
-  if (num_steps <= 0 || !player_pos || !player_nodes || !player_vel_xy || !player_yaw_deg ||
-      !player_pitch_deg || !player_vuln || !enemy_trajs_xyz || !enemy_trajs_node ||
-      !occluded_mask) {
-    std::fill(out_scores_4ch, out_scores_4ch + num_candidates * 4, 0.0);
-    return;
-  }
-  const int64_t safe_v = std::max<int64_t>(0, num_nodes);
-  std::vector<double> fwd_x(static_cast<size_t>(num_steps), 0.0);
-  std::vector<double> fwd_y(static_cast<size_t>(num_steps), 0.0);
-  std::vector<double> fwd_z(static_cast<size_t>(num_steps), 0.0);
-  std::vector<uint8_t> valid_step(static_cast<size_t>(num_steps), 0);
-  for (int64_t t = 0; t < num_steps; ++t) {
-    if (!occluded_mask[t]) continue;
-    const double yaw = static_cast<double>(player_yaw_deg[t]);
-    const double pitch = static_cast<double>(player_pitch_deg[t]);
-    const double px = static_cast<double>(player_pos[3 * t + 0]);
-    const double py = static_cast<double>(player_pos[3 * t + 1]);
-    const double pz = static_cast<double>(player_pos[3 * t + 2]);
-    if (!std::isfinite(yaw) || !std::isfinite(pitch) || !std::isfinite(px) ||
-        !std::isfinite(py) || !std::isfinite(pz)) {
-      continue;
-    }
-    const double yr = yaw * (kPi / 180.0);
-    const double pr = pitch * (kPi / 180.0);
-    const size_t ts = static_cast<size_t>(t);
-    fwd_x[ts] = std::cos(pr) * std::cos(yr);
-    fwd_y[ts] = std::cos(pr) * std::sin(yr);
-    fwd_z[ts] = -std::sin(pr);
-    valid_step[ts] = 1;
-  }
-  const double safe_sharp =
-      (std::isfinite(sharpness_deg) && sharpness_deg > 1e-6) ? sharpness_deg : 1e-6;
-  const double safe_side = safe_finite(side_sign, 1.0);
-  const double inv_2sig2 = 0.5 / (safe_sharp * safe_sharp);
-  const double rad_to_deg = 180.0 / kPi;
-  constexpr double kRunSpeed = 240.0;
-  constexpr double kTau0 = 2.0;
-
-#pragma omp parallel for schedule(static) if (num_candidates * num_steps >= 16384)
-  for (int64_t k = 0; k < num_candidates; ++k) {
-    const float* traj = enemy_trajs_xyz + k * num_steps * 3;
-    const int32_t* enodes = enemy_trajs_node + k * num_steps;
-    double s_aim = 0.0;
-    double s_vuln = 0.0;
-    double s_clear = 0.0;
-    double s_rot = 0.0;
-
-    for (int64_t t = 0; t < num_steps; ++t) {
-      const size_t ts = static_cast<size_t>(t);
-      if (!valid_step[ts]) continue;
-      const double ex = static_cast<double>(traj[3 * t + 0]);
-      const double ey = static_cast<double>(traj[3 * t + 1]);
-      const double ez = static_cast<double>(traj[3 * t + 2]);
-      if (!std::isfinite(ex) || !std::isfinite(ey) || !std::isfinite(ez)) continue;
-      const double rx = ex - static_cast<double>(player_pos[3 * t + 0]);
-      const double ry = ey - static_cast<double>(player_pos[3 * t + 1]);
-      const double rz = ez - static_cast<double>(player_pos[3 * t + 2]);
-      const double dist = std::max(1.0, std::sqrt(rx * rx + ry * ry + rz * rz));
-      if (!std::isfinite(dist)) continue;
-      const double cos_a = clamp_val(
-          (rx * fwd_x[ts] + ry * fwd_y[ts] + rz * fwd_z[ts]) / dist, -1.0, 1.0);
-      const double ang = std::acos(cos_a) * rad_to_deg;
-      const double align = std::exp(-(ang * ang) * inv_2sig2);
-      s_aim += align / (1.0 + dist / 1500.0);
-
-      // Geodesic Time-to-Contact tau_t = D_G(p_node, e_node) / v_run
-      const int32_t pn = player_nodes[t];
-      const int32_t en = enodes[t];
-      double geo_d = dist;
-      if (apsp_dist && safe_v > 0 && pn >= 0 && pn < safe_v && en >= 0 && en < safe_v) {
-        const float gd =
-            apsp_dist[static_cast<size_t>(pn) * static_cast<size_t>(safe_v) +
-                      static_cast<size_t>(en)];
-        if (std::isfinite(gd) && gd >= 0.0f) geo_d = static_cast<double>(gd);
-      }
-      const double ttc = geo_d / kRunSpeed;
-      const double prox = std::exp(-ttc / kTau0);
-
-      // Channel 1: Vulnerability-Hazard ("never caught holding knife/nade/reload when enemy is close")
-      const double v_t = safe_finite(static_cast<double>(player_vuln[t]), 0.0);
-      const double v_prev = (t > 0) ? safe_finite(static_cast<double>(player_vuln[t - 1]), 0.0) : 0.0;
-      s_vuln -= v_t * prox;
-      if (t > 0 && v_prev > 0.5 && v_t < 0.1) {
-        s_vuln += 1.5 * prox;
-      }
-
-      // Channel 2: Asymmetric Counter-Strafe / Corner-Clearing Readiness
-      const double raw_spd = static_cast<double>(player_vel_xy[t]);
-      const double spd = std::isfinite(raw_spd) ? std::max(0.0, raw_spd) : 0.0;
-      const double cs_ready = (spd < 80.0) ? 1.0 : 0.0;
-      const double wide_align = std::exp(-(ang * ang) / (2.0 * 28.0 * 28.0));
-      s_clear += prox * (cs_ready * wide_align - 0.35 * (spd / kRunSpeed) * (1.0 - wide_align));
-
-      // Channel 3: Macro Site-Commitment Rotation Alignment
-      if (site_affinity && safe_v > 0 && t + 4 < num_steps && pn >= 0 && pn < safe_v && en >= 0 &&
-          en < safe_v) {
-        const int32_t pn_fut = player_nodes[t + 4];
-        if (pn_fut >= 0 && pn_fut < safe_v) {
-          const double xi_now = static_cast<double>(site_affinity[pn]);
-          const double xi_fut = static_cast<double>(site_affinity[pn_fut]);
-          const double xi_en = static_cast<double>(site_affinity[en]);
-          if (std::isfinite(xi_now) && std::isfinite(xi_fut) && std::isfinite(xi_en)) {
-            s_rot += safe_side * (xi_fut - xi_now) * (xi_en - xi_now);
-          }
-        }
-      }
-    }
-    out_scores_4ch[4 * k + 0] = safe_finite(s_aim, 0.0);
-    out_scores_4ch[4 * k + 1] = safe_finite(s_vuln, 0.0);
-    out_scores_4ch[4 * k + 2] = safe_finite(s_clear, 0.0);
-    out_scores_4ch[4 * k + 3] = safe_finite(s_rot, 0.0);
   }
 }

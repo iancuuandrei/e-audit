@@ -1,0 +1,59 @@
+# Real Intervention & Representation Ablation Matrix (Path A)
+# Every row alters an active pipeline / training / statistical lever (zero inert labels).
+base_preset: base_6m
+seeds: [42, 137]
+
+ablations:
+  - name: A0_copula_world_4hz
+    description: "Primary Path A: Map-Equivariant CRF + Full-Round Fixed-Budget Copula E-Values @ 4 Hz"
+    method: copula_sinkhorn
+    overrides:
+      step_hz: 4
+      jepa_aux_weight: 0.0
+      sigreg_weight: 0.0
+
+  - name: A1_world_8hz_rate
+    description: "Temporal rate ablation: 8 Hz macro timeline vs 4 Hz default (requires 8 Hz shards & checkpoint)"
+    method: copula_sinkhorn
+    overrides:
+      step_hz: 8
+
+  - name: A2_jepa_sigreg_aux
+    description: "Horizon-conditioned JEPA (1,2,4) + SIGReg auxiliary objective (requires matched checkpoint)"
+    method: copula_sinkhorn
+    overrides:
+      jepa_aux_weight: 0.1
+      sigreg_weight: 0.05
+
+  - name: A3_no_acoustic_obs
+    description: "Sensor intervention: zero out acoustic observation cues at inference (requires trained checkpoint)"
+    method: copula_sinkhorn
+    use_acoustics: false
+    overrides: {}
+
+  - name: A4_no_smoke_occlusion
+    description: "Sensor intervention: disable smoke ray-carving (requires matched shards/checkpoint)"
+    method: copula_sinkhorn
+    overrides:
+      smoke_radius_units: 0.0
+
+  - name: A5_no_teammate_state
+    description: "Teammate-state intervention: mask teammate positions/states/areas (team sightings remain shard-level)"
+    method: copula_sinkhorn
+    team_union: false
+    overrides: {}
+
+  - name: A6_ecrt_comparator
+    description: "Statistical comparator: matched-discretization FFBS Model-X E-CRT (M=64) vs Copula"
+    method: model_x_ecrt
+    overrides: {}
+
+  - name: A7_temporal_gcm_comparator
+    description: "Statistical comparator: Bartlett-PSD Temporal Generalized Covariance Measure"
+    method: temporal_gcm
+    overrides: {}
+
+  - name: A8_empirical_trajectory_bank
+    description: "Zero-GPU comparator: real-trajectory bank counterfactual E-CRT"
+    method: empirical_trajectory_bank
+    overrides: {}

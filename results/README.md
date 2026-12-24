@@ -1,16 +1,15 @@
-# Benchmark Ledger (`E-AUDIT`)
+# Benchmark Results
 
-This directory tracks reproducible evaluation tables across stratified visibility regimes, extreme-tail anti-cheat / side-channel detection, and teacher-to-telemetry distillation.
+**Status: Pre-Training (Stage 0 Verified).**
 
-## Planned Primary Tables
+No real-dataset CS2 benchmark numbers are reported here yet because GPU training (Stages 1–5 on `CounterStrike-Dataset` and `CS2CD`) has not been executed yet.
 
-1. **Table 1 — Stratified 3D Spatial Belief Calibration (`CounterStrike-0.1K` & `1K`, Unseen Map `de_nuke`):**
-   - Regimes: `LOS-clear`, `smoke-occluded`, `wall-NLOS + active audio`, `wall-NLOS + silent`.
-   - Metrics: `NLL ↓`, `Energy Score ES_1 (m) ↓`, `Brier ↓`, `HPD-80% Coverage`, `Recall@3m ↑`.
-2. **Table 2 — Extreme-Tail Side-Channel / Closet-ESP Detection (`FPR <= 1e-4`):**
-   - Models: Telemetry-only baselines (`HAWK`-style, `YAACS`-style), `E-AUDIT (Tier-0 Self)`, `E-AUDIT (Tier-1 Team-Bounded, Ville E-Process + CUSUM)`, and `Distilled Telemetry Student (<5M)`.
-   - Metrics: `Empirical FPR on Clean Pro Test ↓`, `Recall @ FPR=1e-3 ↑`, `Recall @ FPR=1e-4 ↑`, `Mean Detection Delay (rounds) ↓`.
-3. **Table 3 — Silent Team-Comms & Physical Bluff Quantification:**
-   - Mean estimated comms rate `I_comms` (bits/sec) during coordinated executes vs. solo clutches; bluff ranking precision on `bomb_begindefuse -> bomb_abortdefuse` events.
+Once Stages 1–5 complete on Colab, this directory will record versioned, manifest-hashed JSON reports covering:
 
-*Run `python scripts/evaluate_benchmark.py` to populate results JSON and Markdown/LaTeX tables.*
+1. **Stage 1:** Calibrated `AcousticObservationModel` parameters fitted strictly on train-split `0.1K` rotating-POV `.audio.flac` clips.
+2. **Stage 2:** Zero-GPU Empirical Trajectory-Bank & uniform Copula null validity check on `val` (mean $E$ and 95% Clopper–Pearson bounds per map, side, and round window).
+3. **Stage 3–4:** `EnemyWorldNet` forecasting NLL / top-$k$ area accuracy (in-distribution series-disjoint test + zero-shot unseen `de_nuke`) and controlled JEPA + SIGReg ablation (`A2_jepa_sigreg_aux`).
+4. **Stage 5:**
+   - Clean null calibration (`FPR` and 95% Clopper–Pearson upper bounds at $\alpha \in \{10^{-2}, 10^{-3}\}$).
+   - Graded synthetic cheat-injection power (`TPR` at 1% and 0.1% calibrated FPR).
+   - `CS2CD` shared-map AUROC and TPR at 1% FPR (using `no_cheater_present` negatives only, with contamination-adjusted split-conformal p-values and match-clustered intervals).
