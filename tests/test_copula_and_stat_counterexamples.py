@@ -549,9 +549,24 @@ def test_macro_channels_strict_causality_null_validity_and_closet_cheat_power() 
     p_wc2[5] = 3
     p_utl2 = p_utl.copy()
     p_utl2[5] = False
+    # GPT R3 P1 survival-feedback test: ALSO kill & teleport enemy at t=5!
+    # Hidden target X_t MUST stay frozen strictly at cutoff t-1 (zero outcome feedback!).
+    e_al2 = e_al.copy()
+    e_al2[5, 0] = False
+    e_xyz2 = e_xyz.copy()
+    e_xyz2[5, 0] = [-1500.0, -1500.0, 0.0]
+    e_xyz2[5, 1] = [-1500.0, 1500.0, 0.0]
     d_pert = extract_prospective_decisions(
-        p_xyz, p_yaw2, p_al, p_wc2, p_rel, e_xyz, e_al, occ,
-        player_vel_xyz=p_vel2, player_utility_thrown=p_utl2,
+        p_xyz,
+        p_yaw2,
+        p_al,
+        p_wc2,
+        p_rel,
+        e_xyz2,
+        e_al2,
+        occ,
+        player_vel_xyz=p_vel2,
+        player_utility_thrown=p_utl2,
     )
     for attr_s, attr_e in (
         ("aim_step_indices", "aim_enemy_bins"),
@@ -670,9 +685,10 @@ def test_macro_channels_strict_causality_null_validity_and_closet_cheat_power() 
         # Clean player clears independently of hidden occupancy
         wc_c = np.where(rng_cl.random(st) < 0.35, 3, 1).astype(np.int8)
         yw_c = np.where(rng_cl.random(st) < 0.5, 45.0, 0.0).astype(np.float32)
-        # Closet cheater runs careless knife when empty, active off-axis clear when ambush!
-        wc_x = np.where(is_ambush, 1, 3).astype(np.int8)
-        yw_x = np.where(is_ambush, 45.0, 0.0).astype(np.float32)
+        # Closet cheater reacts with realistic 250ms latency to `is_ambush[t - 1]`!
+        amb_prev = np.concatenate([[is_ambush[0]], is_ambush[:-1]])
+        wc_x = np.where(amb_prev, 1, 3).astype(np.int8)
+        yw_x = np.where(amb_prev, 45.0, 0.0).astype(np.float32)
         for wc_arr, yw_arr, bucket in ((wc_c, yw_c, clr_clean_e), (wc_x, yw_x, clr_cheat_e)):
             dec_cl = extract_prospective_decisions(
                 px, yw_arr, pa, wc_arr, pr, ex, ea, oc, player_vel_xyz=pv
@@ -713,7 +729,8 @@ def test_macro_channels_strict_causality_null_validity_and_closet_cheat_power() 
             rad = math.radians(float(e_angs[t]))
             ex[t, 0] = [600.0 * math.cos(rad), 600.0 * math.sin(rad), 0.0]
         yw_uc = rng_u.uniform(-180.0, 180.0, size=st).astype(np.float32)
-        yw_ux = e_angs.astype(np.float32)
+        # Pre-nading wallhacker aims throw at enemy position from `t - 1` (realistic 250ms latency)
+        yw_ux = np.concatenate([[e_angs[0]], e_angs[:-1]]).astype(np.float32)
         for yw_arr, bucket in ((yw_uc, utl_clean_e), (yw_ux, utl_cheat_e)):
             dec_u = extract_prospective_decisions(
                 px, yw_arr, pa, wc_u, pr, ex, ea, oc, player_utility_thrown=ut_u

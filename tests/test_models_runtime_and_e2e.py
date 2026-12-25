@@ -546,6 +546,106 @@ def test_exact_parameter_resume_parity_halftime_eval_and_non_inert_ablations(
     finally:
         train_p.write_bytes(orig_bytes)
 
+    # 5. GPT R3 P0.3 & P1s:
+    #    - Incomplete checkpoint MUST fail closed on locked `test_esp` eval!
+    #    - Cross-GPU empty `{}` GradScaler payload MUST load cleanly into enabled GradScaler!
+    #    - JEPA + SIGReg resume with periodic `eval_every` validation MUST match bitwise!
+    inc_dir = tmp_path / "incomplete_ckpt"
+    inc_dir.mkdir()
+    joint_inc = torch.nn.ModuleDict(
+        {"world": EnemyWorldNet(cfg), "action": CleanActionNuisanceNet(cfg)}
+    )
+    opt_inc = torch.optim.AdamW(joint_inc.parameters(), lr=1e-3)
+    save_atomic_checkpoint(
+        inc_dir / "world_latest.pt",
+        model=joint_inc,
+        optimizer=opt_inc,
+        cfg=cfg,
+        step=1,
+        update_steps=1,
+        epoch=0,
+        split_manifest_sha256=man["split_manifest_sha256"],
+        extra_meta={"target_updates": 6000, "completed_target_updates": False},
+        scaler=torch.amp.GradScaler("cpu", enabled=False),
+    )
+    with pytest.raises(RuntimeError, match="incomplete checkpoint"):
+        evaluate_shards(
+            shards_dir=shards_dir, cfg=cfg, checkpoint_dir=inc_dir, eval_splits=("test_esp",)
+        )
+    # Dev/val split or explicit override succeeds AND empty scaler loads into enabled GradScaler!
+    assert (
+        evaluate_shards(
+            shards_dir=shards_dir,
+            cfg=cfg,
+            checkpoint_dir=inc_dir,
+            eval_splits=("val",),
+            account_scores_out=tmp_path / "val_accts.json",
+        )["nuisance_source"]
+        == "trained_models"
+    )
+    val_accts = json.loads((tmp_path / "val_accts.json").read_text(encoding="utf-8"))["accounts"]
+    assert len(val_accts) > 0
+    load_verified_checkpoint(
+        inc_dir / "world_latest.pt",
+        model=joint_inc,
+        cfg=cfg,
+        split_manifest_sha256=man["split_manifest_sha256"],
+        scaler=torch.amp.GradScaler("cpu", enabled=True),
+    )
+
+    # Exact JEPA + SIGReg bitwise resume EVEN WITH `eval_every=2` validation!
+    cfg_jepa = dataclasses.replace(cfg, jepa_aux_weight=0.1, sigreg_weight=0.05)
+    prev_th2 = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        j_u = tmp_path / "jepa_u"
+        train_path_a(
+            shards_dir=shards_dir,
+            checkpoint_dir=j_u,
+            cfg=cfg_jepa,
+            steps=4,
+            total_steps=4,
+            save_every=2,
+            eval_every=2,
+            log_every=0,
+            resume_mode="never",
+            device_arg="cpu",
+            seed=29,
+        )
+        j_r = tmp_path / "jepa_r"
+        train_path_a(
+            shards_dir=shards_dir,
+            checkpoint_dir=j_r,
+            cfg=cfg_jepa,
+            steps=2,
+            total_steps=4,
+            save_every=2,
+            eval_every=2,
+            log_every=0,
+            resume_mode="never",
+            device_arg="cpu",
+            seed=29,
+        )
+        train_path_a(
+            shards_dir=shards_dir,
+            checkpoint_dir=j_r,
+            cfg=cfg_jepa,
+            steps=4,
+            total_steps=4,
+            save_every=2,
+            eval_every=2,
+            log_every=0,
+            resume_mode="required",
+            device_arg="cpu",
+            seed=29,
+        )
+    finally:
+        torch.set_num_threads(prev_th2)
+    wj_u = torch.load(j_u / "world_latest.pt", map_location="cpu", weights_only=False)["model"]
+    wj_r = torch.load(j_r / "world_latest.pt", map_location="cpu", weights_only=False)["model"]
+    for k in wj_u:
+        assert torch.equal(wj_u[k], wj_r[k]), f"JEPA+SIGReg val RNG drift on resume for {k}!"
+
     # Verify real trained checkpoint loads cleanly into `audit_round_path_a` + visualizer!
     wm_tr = EnemyWorldNet(cfg).eval()
     am_tr = CleanActionNuisanceNet(cfg).eval()

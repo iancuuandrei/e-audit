@@ -154,10 +154,11 @@ class GraphFeynmanKacSmoother:
 
         prior_lin = _sanitize_prior_linear(prior_prob, v)
 
-        # Steep potential ranges (> 40 nats across states) can underflow alternative paths in
-        # linear Rabiner scaling even without hitting total zero mass; use exact log-domain FB!
-        max_span = float(np.max(np.max(pot, axis=1) - np.min(pot, axis=1)))
-        if force_log_domain or max_span > 40.0 or not clip_potentials:
+        # Steep single-step OR cumulative potential spans (> 40 nats across steps) can underflow
+        # alternative paths in linear Rabiner scaling (e.g. [0,25]x30 + [25,0]x30 = -750 nats)
+        # even without hitting total zero mass; route directly to exact log-domain FB!
+        cum_span = float(np.sum(np.max(pot, axis=1) - np.min(pot, axis=1)))
+        if force_log_domain or cum_span > 40.0 or not clip_potentials:
             return self._sample_ffbs_log_domain(
                 pot, pin_arr, prior_lin, num_samples=m, return_gamma=return_gamma, seed=seed
             )

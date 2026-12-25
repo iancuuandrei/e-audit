@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from e_audit.cli import build_synthetic_smoke_arena
 from e_audit.config import MODEL_PRESETS
@@ -24,7 +25,12 @@ from e_audit.data.schema import (
     classify_weapon_id,
     classify_weapon_name,
 )
-from e_audit.data.shards import build_separated_round_views
+from e_audit.data.shards import (
+    build_separated_round_views,
+    load_verified_shard_tensors,
+    save_shard_npz,
+    sha256_shard_file,
+)
 from e_audit.data.splits import (
     assert_zero_series_leakage,
     build_cs2cd_eval_splits,
@@ -422,3 +428,57 @@ def test_series_disjoint_splits_hive_manifest_and_strict_audio_calibration(tmp_p
     hf_data = json.loads(out_hf.read_text(encoding="utf-8"))
     assert hf_data["used_frozen_splits"] is True
     assert hf_data["calibrated_clips"] == 0  # Excluded because canonical partition is `cal`!
+
+    # GPT R3 P0.1 & Opus R3 P0.2: Map-less 1K manifest MUST fail loudly (never leak de_nuke!)
+    with pytest.raises(ValueError, match="Missing authoritative map_name"):
+        build_series_disjoint_pro_splits(
+            [{"match_id": "m_nuke_nomap", "series_id": "s_nk", "map_name": "", "split": "train"}]
+        )
+
+    # GPT R3 P1: Versioned v2 shards MUST reject missing SHA-256, missing split, or legacy v1!
+    arena_v = build_synthetic_smoke_arena()
+    legacy_p = tmp_path / "legacy_v1.npz"
+    z5 = np.zeros((4, 5), dtype=np.bool_)
+    np.savez_compressed(
+        legacy_p,
+        team_features=np.zeros((4, 5, 12), dtype=np.float16),
+        public_features=np.zeros((4, 8), dtype=np.float32),
+        observer_areas=np.zeros((4, 5), dtype=np.int16),
+        sighting_areas=np.full((4, 5), -1, dtype=np.int16),
+        sighting_age_sec=np.full((4, 5), 99.0, dtype=np.float16),
+        acoustic_cues=np.zeros((4, 5, 4), dtype=np.float16),
+        team_visibility_mask=z5,
+        enemy_areas=np.zeros((4, 5), dtype=np.int16),
+        enemy_xyz=np.zeros((4, 5, 3), dtype=np.float32),
+        enemy_alive=z5,
+        player_xyz=np.zeros((4, 5, 3), dtype=np.float32),
+        player_yaw_deg=np.zeros((4, 5), dtype=np.float32),
+        player_pitch_deg=np.zeros((4, 5), dtype=np.float32),
+        player_vel_xyz=np.zeros((4, 5, 3), dtype=np.float32),
+        player_weapon_class=np.zeros((4, 5), dtype=np.int8),
+        player_reloading=z5,
+        player_alive=z5,
+        player_valid_bits=np.zeros((4, 5), dtype=np.uint32),
+        ticks=np.arange(4, dtype=np.int64) * 16,
+        meta_json=np.array(json.dumps({"split": "train"})),
+    )
+    leg_sha = sha256_shard_file(legacy_p)
+    with pytest.raises(ValueError, match="Missing required shard_sha256"):
+        load_verified_shard_tensors(legacy_p, expected_sha256=None, expected_split="train")
+    with pytest.raises(ValueError, match="missing `player_utility_thrown`"):
+        load_verified_shard_tensors(legacy_p, expected_sha256=leg_sha, expected_split="train")
+    # Valid v2 shard with empty embedded split MUST ALSO fail!
+    v2_nosplit = tmp_path / "v2_nosplit.npz"
+    from e_audit.cli import simulate_synthetic_smoke_round
+
+    rnd_s = simulate_synthetic_smoke_round(arena_v, steps=8, esp_tracking=False, seed=3)
+    v_s = build_separated_round_views(
+        rnd_s,
+        observer_team=3,
+        player_areas=np.zeros((8, 10), dtype=np.int32),
+        team_sees_enemy=np.zeros((8, 5), dtype=np.bool_),
+    )
+    save_shard_npz(v2_nosplit, v_s, {"match_id": "m0"})
+    v2_sha = sha256_shard_file(v2_nosplit)
+    with pytest.raises(ValueError, match="Shard split mismatch or missing"):
+        load_verified_shard_tensors(v2_nosplit, expected_sha256=v2_sha, expected_split="train")

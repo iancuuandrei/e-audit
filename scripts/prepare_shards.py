@@ -31,6 +31,7 @@ from e_audit.data.loaders import (
     load_cs2cd_match_json_and_parquet,
 )
 from e_audit.data.shards import (
+    SHARD_SCHEMA_VERSION,
     build_separated_round_views,
     compute_manifest_sha256,
     save_shard_npz,
@@ -139,6 +140,7 @@ def _save_round_both_povs(
     domain: str,
     series_id: str,
     seed_base: int,
+    source_partition: str = "",
 ) -> list[dict[str, Any]]:
     """Locate players once, compute direct visibility per side, and save verified `.npz` shards."""
     player_areas = _locate_all_players_round(
@@ -177,6 +179,7 @@ def _save_round_both_povs(
             "match_id": rnd.match_id,
             "series_id": series_id,
             "domain": domain,
+            "source_partition": source_partition,
             "round_num": int(rnd.round_idx),
             "map_name": rnd.map_name,
             "observer_team": observer_team,
@@ -184,6 +187,7 @@ def _save_round_both_povs(
             "source_dataset": rnd.source_dataset,
             "split": split_name,
             "num_steps": int(rnd.num_steps),
+            "shard_schema_version": SHARD_SCHEMA_VERSION,
         }
         save_shard_npz(shard_path, views, meta)
         shard_sha = sha256_shard_file(shard_path)
@@ -251,6 +255,13 @@ def prepare_synthetic_smoke_shards(
     return _write_manifest(out_dir, manifest_body, status="complete")
 
 
+def _norm_match_id_val(raw: Any) -> str:
+    s = str(raw or "").strip()
+    if s.endswith(".dem"):
+        s = s[:-4]
+    return s
+
+
 def prepare_real_local_shards(
     out_dir: Path,
     cfg: EAuditConfig,
@@ -259,9 +270,11 @@ def prepare_real_local_shards(
     local_cs2cd_dir: Path | None,
     pvs_cache_dir: Path,
     pro_manifest_path: Path | None = None,
+    pro_metadata_path: Path | None = None,
     acoustic_calibration_path: Path | None = None,
     max_matches: int | None = None,
     allow_unverified_pro_metadata: bool = False,
+    resume: bool = True,
 ) -> Path:
     """Convert real local CounterStrike-1K/10K & CS2CD Parquets into frozen verified shards."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -293,10 +306,57 @@ def prepare_real_local_shards(
     manifest_entries: list[dict[str, Any]] = []
     eval_annotations: dict[str, Any] = {}
     ann_path = out_dir / "cs2cd_eval_annotations_DO_NOT_TRAIN.json"
+    done_matches: set[tuple[str, str]] = set()
+
+    # Resumable shard preparation (Opus R3 P1): reload verified existing entries & skip done matches
+    existing_mp = out_dir / "split_manifest.json"
+    if resume and existing_mp.is_file():
+        try:
+            prev_man = json.loads(existing_mp.read_text(encoding="utf-8"))
+            if (
+                isinstance(prev_man, dict)
+                and prev_man.get("mode") == "real_local"
+                and int(prev_man.get("config_step_hz", -1)) == cfg.step_hz
+                and str(prev_man.get("held_out_map", "")) == cfg.held_out_map
+                and list(prev_man.get("quarantined_series_ids", []))
+                == list(cfg.quarantined_series_ids)
+            ):
+                kept_by_match: dict[tuple[str, str], list[dict[str, Any]]] = {}
+                bad_matches: set[tuple[str, str]] = set()
+                for pe in prev_man.get("entries", []):
+                    if not isinstance(pe, dict):
+                        continue
+                    dom_k = str(pe.get("domain", "pro"))
+                    mid_k = str(pe.get("match_id", ""))
+                    mk = (dom_k, mid_k)
+                    sp_file = out_dir / str(pe.get("shard_relpath", ""))
+                    exp_sha = str(pe.get("shard_sha256", "")).strip()
+                    ver_ok = int(pe.get("shard_schema_version", 1)) >= SHARD_SCHEMA_VERSION
+                    if (
+                        ver_ok
+                        and exp_sha
+                        and sp_file.is_file()
+                        and sha256_shard_file(sp_file) == exp_sha
+                    ):
+                        kept_by_match.setdefault(mk, []).append(pe)
+                    else:
+                        bad_matches.add(mk)
+                for mk, rows_k in kept_by_match.items():
+                    if mk not in bad_matches and rows_k:
+                        manifest_entries.extend(rows_k)
+                        done_matches.add(mk)
+                if ann_path.is_file():
+                    raw_ann = json.loads(ann_path.read_text(encoding="utf-8"))
+                    if isinstance(raw_ann, dict):
+                        eval_annotations.update(raw_ann)
+        except (OSError, json.JSONDecodeError, ValueError):
+            manifest_entries = []
+            done_matches = set()
 
     def _flush(*, status: str) -> Path:
         manifest_body: dict[str, Any] = {
             "mode": "real_local",
+            "shard_schema_version": SHARD_SCHEMA_VERSION,
             "config_step_hz": cfg.step_hz,
             "smoke_radius_units": cfg.smoke_radius_units,
             "held_out_map": cfg.held_out_map,
@@ -312,11 +372,12 @@ def prepare_real_local_shards(
             atomic_write_json(ann_path, eval_annotations)
         return mp
 
-    # 1. CounterStrike-1K / 10K: FREEZE FULL MANIFEST SPLITS BEFORE LOCAL SUBSETTING!
+    # 1. CounterStrike-1K / 10K: JOIN AUTHORITATIVE MAP METADATA BEFORE FREEZING SPLITS!
     if local_pro_dir is not None and local_pro_dir.is_dir():
         auto_manifest = pro_manifest_path
         if auto_manifest is None:
-            for cand_name in (
+            for rel_cand in (
+                "releases/1k/matches.parquet",
                 "manifest.parquet",
                 "manifest.csv",
                 "manifest.json",
@@ -324,49 +385,103 @@ def prepare_real_local_shards(
                 "metadata.csv",
             ):
                 for base_d in (local_pro_dir, local_pro_dir.parent):
-                    c = base_d / cand_name
+                    c = base_d / rel_cand
                     if c.is_file():
                         auto_manifest = c
                         break
                 if auto_manifest is not None:
                     break
 
+        auto_metadata = pro_metadata_path
+        if auto_metadata is None:
+            for rel_meta in ("metadata/matches.parquet", "metadata/matches.csv"):
+                for base_d in (local_pro_dir, local_pro_dir.parent):
+                    c = base_d / rel_meta
+                    if c.is_file():
+                        auto_metadata = c
+                        break
+                if auto_metadata is not None:
+                    break
+
         full_manifest_rows = _load_pro_manifest_rows(auto_manifest)
+        pro_meta_rows = _load_pro_manifest_rows(auto_metadata)
+        pro_meta_join_index = _index_manifest_rows(pro_meta_rows)
         pro_meta_index = _index_manifest_rows(full_manifest_rows)
 
-        # Build canonical frozen splits over the FULL release manifest FIRST (GPT R2 P0.3!)
+        # Discover ALL local Hive match directories FIRST so Hive map=X can supplement metadata
+        # BEFORE freezing splits (never after — closes GPT R3 P0.1 & Opus R3 P0.2!).
+        state_files = sorted(local_pro_dir.rglob("states.parquet"))
+        all_pro_dirs = [sf.parent for sf in state_files]
+        hive_map_by_mid: dict[str, str] = {}
+        for d_scan in all_pro_dirs:
+            hm, hmid = _parse_hive_match_dir(d_scan)
+            if hm and hmid:
+                hive_map_by_mid[_norm_match_id_val(hmid)] = hm
+
+        # Build canonical frozen splits over the FULL release manifest FIRST!
         frozen_rec_by_mid: dict[str, MatchSplitRecord] = {}
         if full_manifest_rows:
             norm_full_rows: list[dict[str, Any]] = []
             for r in full_manifest_rows:
-                mid_r = str(
+                mid_r = _norm_match_id_val(
                     r.get("match_id")
                     or r.get("demo_id")
                     or r.get("match_hash")
                     or r.get("match")
                     or ""
-                ).strip()
-                if mid_r.endswith(".dem"):
-                    mid_r = mid_r[:-4]
+                )
                 if not mid_r:
                     continue
+                meta_j = pro_meta_join_index.get(mid_r, {})
+                m_resolved = (
+                    str(
+                        r.get("map_name")
+                        or r.get("map")
+                        or meta_j.get("map_name")
+                        or meta_j.get("map")
+                        or hive_map_by_mid.get(mid_r)
+                        or ""
+                    )
+                    .strip()
+                    .lower()
+                )
+                if m_resolved in ("", "unknown") and not allow_unverified_pro_metadata:
+                    raise ValueError(
+                        f"Pro manifest row match_id={mid_r!r} has missing map_name! "
+                        "Official `releases/1k/matches.parquet` omits `map` — pass "
+                        "`--pro-metadata metadata/matches.parquet` so all maps (especially "
+                        f"held-out {cfg.held_out_map!r}) are joined BEFORE freezing splits."
+                    )
                 norm_full_rows.append(
                     {
                         "match_id": mid_r,
-                        "map_name": str(r.get("map_name") or r.get("map") or "").strip().lower(),
-                        "hltv_url": str(r.get("hltv_url") or "").strip(),
-                        "series_id": str(r.get("series_id") or "").strip(),
-                        "split": str(r.get("split") or "").strip().lower(),
-                        "release": str(r.get("release") or "1k").strip().lower(),
-                        "in_01k": bool(r.get("in_01k", False)),
+                        "map_name": m_resolved or "unknown",
+                        "hltv_url": str(
+                            r.get("hltv_url") or meta_j.get("hltv_url") or ""
+                        ).strip(),
+                        "series_id": str(
+                            r.get("series_id") or meta_j.get("series_id") or ""
+                        ).strip(),
+                        "split": str(r.get("split") or meta_j.get("split") or "").strip().lower(),
+                        "release": str(
+                            r.get("release") or meta_j.get("release") or "1k"
+                        )
+                        .strip()
+                        .lower(),
+                        "in_01k": bool(r.get("in_01k", meta_j.get("in_01k", False))),
                     }
                 )
             full_recs = build_series_disjoint_pro_splits(
                 norm_full_rows,
                 held_out_map=cfg.held_out_map,
                 quarantined_series=cfg.quarantined_series_ids,
+                require_known_maps=not allow_unverified_pro_metadata,
             )
-            assert_zero_series_leakage(full_recs)
+            assert_zero_series_leakage(
+                full_recs,
+                held_out_map=cfg.held_out_map,
+                quarantined_series=cfg.quarantined_series_ids,
+            )
             for rec in full_recs:
                 frozen_rec_by_mid[rec.match_id] = rec
             # Persist frozen split table so Stage 1 audio calibration joins exact canonical train!
@@ -387,10 +502,7 @@ def prepare_real_local_shards(
                 },
             )
 
-        state_files = sorted(local_pro_dir.rglob("states.parquet"))
-        pro_dirs = [sf.parent for sf in state_files]
-        if max_matches is not None:
-            pro_dirs = pro_dirs[:max_matches]
+        pro_dirs = all_pro_dirs[:max_matches] if max_matches is not None else all_pro_dirs
 
         local_recs: list[MatchSplitRecord] = []
         dir_by_id: dict[str, Path] = {}
@@ -402,36 +514,40 @@ def prepare_real_local_shards(
             file_meta: dict[str, Any] = (
                 json.loads(meta_f.read_text(encoding="utf-8")) if meta_f.is_file() else {}
             )
-            mid_cand = str(file_meta.get("match_id") or hive_mid or d.name).strip()
-            if mid_cand.endswith(".dem"):
-                mid_cand = mid_cand[:-4]
-            man_row = pro_meta_index.get(mid_cand) or pro_meta_index.get(d.name) or {}
-            mid = str(man_row.get("match_id") or man_row.get("demo_id") or mid_cand).strip()
-            if mid.endswith(".dem"):
-                mid = mid[:-4]
+            mid_cand = _norm_match_id_val(file_meta.get("match_id") or hive_mid or d.name)
+            man_row = (
+                pro_meta_index.get(mid_cand)
+                or pro_meta_index.get(d.name)
+                or pro_meta_join_index.get(mid_cand)
+                or {}
+            )
+            mid = _norm_match_id_val(
+                man_row.get("match_id") or man_row.get("demo_id") or mid_cand
+            )
             dir_by_id[mid] = d
 
             if mid in frozen_rec_by_mid:
                 rec = frozen_rec_by_mid[mid]
-                # Prefer Hive map name if full manifest omitted map
-                if rec.map_name in ("", "unknown") and hive_map:
-                    rec = MatchSplitRecord(
-                        match_id=rec.match_id,
-                        series_id=rec.series_id,
-                        map_name=hive_map,
-                        partition=rec.partition,
-                        source_release=rec.source_release,
-                        in_01k=rec.in_01k,
-                        is_shared_map=rec.is_shared_map,
+                if (
+                    hive_map
+                    and rec.map_name not in ("", "unknown")
+                    and hive_map != rec.map_name
+                ):
+                    raise ValueError(
+                        f"Map mismatch for match_id={mid!r}: manifest says {rec.map_name!r} "
+                        f"but Hive path says {hive_map!r}!"
                     )
                 local_recs.append(rec)
                 continue
 
             # Fallback only when no full manifest covered this match
+            meta_j = pro_meta_join_index.get(mid, {})
             mname = (
                 str(
                     man_row.get("map_name")
                     or man_row.get("map")
+                    or meta_j.get("map_name")
+                    or meta_j.get("map")
                     or file_meta.get("map_name")
                     or file_meta.get("map")
                     or hive_map
@@ -440,15 +556,27 @@ def prepare_real_local_shards(
                 .strip()
                 .lower()
             )
-            hltv_url = str(man_row.get("hltv_url") or file_meta.get("hltv_url") or "").strip()
-            sid = str(man_row.get("series_id") or file_meta.get("series_id") or "").strip()
-            pub_split = str(man_row.get("split") or file_meta.get("split") or "").strip().lower()
+            hltv_url = str(
+                man_row.get("hltv_url")
+                or meta_j.get("hltv_url")
+                or file_meta.get("hltv_url")
+                or ""
+            ).strip()
+            sid = str(
+                man_row.get("series_id")
+                or meta_j.get("series_id")
+                or file_meta.get("series_id")
+                or ""
+            ).strip()
+            pub_split = str(
+                man_row.get("split") or meta_j.get("split") or file_meta.get("split") or ""
+            ).strip().lower()
             if not mname or (not sid and not hltv_url):
                 if not allow_unverified_pro_metadata:
                     raise ValueError(
                         f"Missing authoritative map_name/series provenance for pro match dir {d}. "
-                        "Supply --pro-manifest or meta.json with (map_name, series_id/hltv_url, "
-                        "split), or pass --allow-unverified-pro-metadata explicitly."
+                        "Supply --pro-manifest + --pro-metadata (or meta.json with map_name, "
+                        "series_id/hltv_url, split), or pass --allow-unverified-pro-metadata."
                     )
                 if not mname:
                     mname = "unknown"
@@ -461,7 +589,12 @@ def prepare_real_local_shards(
                     "hltv_url": hltv_url,
                     "series_id": sid,
                     "split": pub_split,
-                    "release": str(man_row.get("release") or file_meta.get("release") or "1k"),
+                    "release": str(
+                        man_row.get("release")
+                        or meta_j.get("release")
+                        or file_meta.get("release")
+                        or "1k"
+                    ),
                 }
             )
 
@@ -470,12 +603,21 @@ def prepare_real_local_shards(
                 fallback_rows,
                 held_out_map=cfg.held_out_map,
                 quarantined_series=cfg.quarantined_series_ids,
+                require_known_maps=not allow_unverified_pro_metadata,
             )
-            assert_zero_series_leakage(fb_recs)
             local_recs.extend(fb_recs)
+
+        # Validate COMBINED (manifest + fallback) records together for zero series/Nuke leakage!
+        assert_zero_series_leakage(
+            local_recs,
+            held_out_map=cfg.held_out_map,
+            quarantined_series=cfg.quarantined_series_ids,
+        )
 
         for idx_m, rec in enumerate(local_recs):
             if rec.partition == "quarantine":
+                continue
+            if ("pro", rec.match_id) in done_matches:
                 continue
             m_ctx = _get_map(rec.map_name)
             if m_ctx is None:
@@ -506,9 +648,18 @@ def prepare_real_local_shards(
                         domain="pro",
                         series_id=rec.series_id,
                         seed_base=10000 + idx_m * 100 + rnd.round_idx,
+                        source_partition=f"pro_{rec.source_release}",
                     )
                 )
+            done_matches.add(("pro", rec.match_id))
             _flush(status="in_progress")
+            if (idx_m + 1) % 10 == 0 or (idx_m + 1) == len(local_recs):
+                print(
+                    f"[prepare pro {idx_m + 1}/{len(local_recs)}] "
+                    f"match={rec.match_id} map={rec.map_name} split={rec.partition} "
+                    f"shards={len(manifest_entries)}",
+                    flush=True,
+                )
 
     # 2. CS2CD (recursive discovery under with_cheater_present/ & no_cheater_present/)
     if local_cs2cd_dir is not None and local_cs2cd_dir.is_dir():
@@ -542,6 +693,8 @@ def prepare_real_local_shards(
 
         cs2_recs = build_cs2cd_eval_splits(no_cheat_rows, with_cheat_rows)
         for idx_m, rec in enumerate(cs2_recs):
+            if ("mm", rec.match_id) in done_matches:
+                continue
             m_ctx = _get_map(rec.map_name)
             if m_ctx is None:
                 continue
@@ -579,9 +732,18 @@ def prepare_real_local_shards(
                         domain="mm",
                         series_id=rec.match_id,
                         seed_base=50000 + idx_m * 100 + rnd.round_idx,
+                        source_partition=rec.source_release,
                     )
                 )
+            done_matches.add(("mm", rec.match_id))
             _flush(status="in_progress")
+            if (idx_m + 1) % 10 == 0 or (idx_m + 1) == len(cs2_recs):
+                print(
+                    f"[prepare cs2cd {idx_m + 1}/{len(cs2_recs)}] "
+                    f"match={rec.match_id} map={rec.map_name} split={rec.partition} "
+                    f"shards={len(manifest_entries)}",
+                    flush=True,
+                )
 
     if not manifest_entries:
         raise RuntimeError(
@@ -597,11 +759,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", type=str, required=True)
     parser.add_argument("--local-pro-dir", type=str, default=None)
     parser.add_argument("--pro-manifest", type=str, default=None)
+    parser.add_argument("--pro-metadata", type=str, default=None)
     parser.add_argument("--local-cs2cd-dir", type=str, default=None)
     parser.add_argument("--acoustic-calibration", type=str, default=None)
     parser.add_argument("--pvs-cache-dir", type=str, default="data/pvs_cache")
     parser.add_argument("--max-matches", type=int, default=None)
     parser.add_argument("--allow-unverified-pro-metadata", action="store_true")
+    parser.add_argument("--no-resume", action="store_true")
     parser.add_argument("--synthetic-smoke", action="store_true")
     parser.add_argument("--rounds-per-split", type=int, default=6)
     args = parser.parse_args(argv)
@@ -618,11 +782,13 @@ def main(argv: list[str] | None = None) -> int:
             local_cs2cd_dir=Path(args.local_cs2cd_dir) if args.local_cs2cd_dir else None,
             pvs_cache_dir=Path(args.pvs_cache_dir),
             pro_manifest_path=Path(args.pro_manifest) if args.pro_manifest else None,
+            pro_metadata_path=Path(args.pro_metadata) if args.pro_metadata else None,
             acoustic_calibration_path=Path(args.acoustic_calibration)
             if args.acoustic_calibration
             else None,
             max_matches=args.max_matches,
             allow_unverified_pro_metadata=args.allow_unverified_pro_metadata,
+            resume=not args.no_resume,
         )
     print(json.dumps({"manifest": str(mp)}, indent=2))
     return 0

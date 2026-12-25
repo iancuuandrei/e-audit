@@ -155,6 +155,9 @@ def evaluate_shards(
     annotations_path: Path | None = None,
     device_arg: str = "cpu",
     pvs_cache_dir: Path | None = None,
+    allow_incomplete_checkpoint: bool = False,
+    account_scores_out: Path | None = None,
+    max_eval_matches: int | None = None,
 ) -> dict[str, Any]:
     """Run domain-separated, series-clustered Path A evaluation across all 10 players per match."""
     manifest_path = shards_dir / "split_manifest.json"
@@ -197,7 +200,7 @@ def evaluate_shards(
         world_model = EnemyWorldNet(cfg).to(device).eval()
         action_model = CleanActionNuisanceNet(cfg).to(device).eval()
         joint = torch.nn.ModuleDict({"world": world_model, "action": action_model})
-        load_latest_verified_checkpoint(
+        ckpt_payload = load_latest_verified_checkpoint(
             checkpoint_dir / "world_latest.pt",
             checkpoint_dir / "world_latest.prev.pt",
             model=joint,
@@ -206,6 +209,21 @@ def evaluate_shards(
             map_location=device,
             require_receipt=True,
         )
+        # P0.3 Guard: refuse to unlock locked test/OOD evaluation on an incomplete checkpoint!
+        has_locked_split = any(s in ("test", "ood_map_test", "test_esp") for s in req_splits)
+        em_ckpt = (
+            ckpt_payload.get("extra_meta", {})
+            if isinstance(ckpt_payload.get("extra_meta"), dict)
+            else {}
+        )
+        ckpt_completed = bool(em_ckpt.get("completed_target_updates", True))
+        if has_locked_split and (not ckpt_completed) and (not allow_incomplete_checkpoint):
+            raise RuntimeError(
+                f"Refusing locked evaluation on splits={req_splits} using incomplete checkpoint "
+                f"in {checkpoint_dir} (update_steps={ckpt_payload.get('update_steps')}, "
+                f"target_updates={em_ckpt.get('target_updates')}). Resume training to completion "
+                "or pass --allow-incomplete-checkpoint explicitly for debugging."
+            )
 
     # Fit Zero-GPU Empirical Trajectory Bank ONLY when `method == "empirical_trajectory_bank"`!
     traj_bank = EmpiricalTrajectoryBank()
@@ -300,11 +318,25 @@ def evaluate_shards(
     domain_split_account_scores: dict[
         tuple[str, str], dict[tuple[str, str], tuple[float, float]]
     ] = {}
+    exported_account_rows: list[dict[str, Any]] = []
 
     for sp in req_splits:
         sp_entries = [e for e in entries if e.get("split") == sp]
         if not sp_entries:
             continue
+        if max_eval_matches is not None and max_eval_matches > 0:
+            allowed_mids = sorted({str(e["match_id"]) for e in sp_entries})[:max_eval_matches]
+            allowed_set = set(allowed_mids)
+            sp_entries = [e for e in sp_entries if str(e["match_id"]) in allowed_set]
+
+        # Track authoritative `source_partition` per match so cheater lobbies are NEVER counted
+        # as clean clusters even when `--annotations-json` is omitted!
+        match_source_part: dict[str, str] = {}
+        for e_sp in sp_entries:
+            mid_sp = str(e_sp.get("match_id", ""))
+            sp_part = str(e_sp.get("source_partition", "") or "")
+            if mid_sp and sp_part:
+                match_source_part[mid_sp] = sp_part
 
         # key = (domain, series_id, match_id, account_id) -> list of round tuples
         # (round_num, aim_e, rdy_e, rot_t_e, rot_a_e, clr_e, utl_e, ecrt_e, gcm_z, bank_e)
@@ -425,7 +457,9 @@ def evaluate_shards(
                         torch.exp(ao["utility_log_probs"][0]).cpu().numpy().astype(np.float64)
                     )
                 else:
-                    # Teammate-state ablation (B=5): masks out teammate state/area slots j != k
+                    # Solo-POV ablation (B=5): masks out teammate state/area slots j != k AND
+                    # strips shared team sightings & shared team acoustics so solo inference NEVER
+                    # broadcasts team intelligence across observers (closes GPT R3 solo POV!).
                     t_s = int(pf.shape[1])
                     tf_solo = torch.zeros(
                         (5, t_s, 5, tf_raw.shape[-1]), device=device, dtype=tf_raw.dtype
@@ -435,9 +469,13 @@ def evaluate_shards(
                         tf_solo[k, :, k, :] = tf_raw[0, :, k, :]
                         oa_solo[k, :, k] = oa_raw[0, :, k]
                     pf_b = pf.expand(5, -1, -1)
-                    ac_b = ac.expand(5, -1, -1, -1)
-                    sa_b = sa_raw.expand(5, -1, -1)
-                    sia_b = sia_raw.expand(5, -1, -1)
+                    ac_solo = torch.zeros(
+                        (5, t_s, ac.shape[2], ac.shape[3]), device=device, dtype=ac.dtype
+                    )
+                    sa_solo = torch.full((5, t_s, sa_raw.shape[2]), 99.0, device=device)
+                    sia_solo = torch.full(
+                        (5, t_s, sia_raw.shape[2]), -1, device=device, dtype=sia_raw.dtype
+                    )
                     wo = world_model(
                         node_feat=nf,
                         edge_src=es,
@@ -445,20 +483,20 @@ def evaluate_shards(
                         edge_feat=ef,
                         team_features=tf_solo,
                         public_features=pf_b,
-                        acoustic_cues=ac_b,
-                        sighting_age_sec=sa_b,
+                        acoustic_cues=ac_solo,
+                        sighting_age_sec=sa_solo,
                         observer_areas=oa_solo,
-                        sighting_areas=sia_b,
+                        sighting_areas=sia_solo,
                         map_coords=mc,
                     )
                     ao = action_model(
                         tf_solo,
                         pf_b,
-                        ac_b,
-                        sa_b,
+                        ac_solo,
+                        sa_solo,
                         node_feat=nf,
                         observer_areas=oa_solo,
-                        sighting_areas=sia_b,
+                        sighting_areas=sia_solo,
                     )
                     idx_k = torch.arange(5, device=device)
                     q_sec_3d = (
@@ -884,14 +922,40 @@ def evaluate_shards(
             domain_split_account_scores[(dom, sp)] = {
                 ma: (acct_lw[ma], acct_me[ma]) for ma in acct_lw
             }
+            for (mid, aid), lw_v in sorted(acct_lw.items()):
+                ann_r = annotations.get(mid)
+                is_ch_acct = bool(
+                    ann_r is not None
+                    and aid in {str(x) for x in ann_r.get("cheater_steamids", [])}
+                )
+                exported_account_rows.append(
+                    {
+                        "split": sp,
+                        "domain": dom,
+                        "cluster_id": cluster_map[(mid, aid)],
+                        "match_id": mid,
+                        "account_id": aid,
+                        "max_log_wealth": round(float(lw_v), 6),
+                        "mean_round_e": round(float(acct_me[(mid, aid)]), 6),
+                        "per_channel_max_log_wealth": {
+                            k_ch: round(float(v_ch), 6)
+                            for k_ch, v_ch in acct_ch_lw.get((mid, aid), {}).items()
+                        },
+                        "is_annotated_cheater": is_ch_acct,
+                        "source_partition": match_source_part.get(mid, ""),
+                    }
+                )
 
-            # Separate CLEAN clusters from ANNOTATED-CHEATER matches (never inflate clean FPR!)
+            # Separate CLEAN clusters from CHEATER lobbies even if annotations are omitted!
             clean_cluster_lw: dict[str, list[float]] = {}
             clean_cluster_me: dict[str, list[float]] = {}
             for (mid, aid), lw_v in acct_lw.items():
                 ann_info = annotations.get(mid)
-                is_cheater_lobby = ann_info is not None and "with_cheater" in str(
-                    ann_info.get("partition", "")
+                src_p_low = match_source_part.get(mid, "").lower()
+                is_cheater_lobby = (
+                    (ann_info is not None and "with_cheater" in str(ann_info.get("partition", "")))
+                    or ("with_cheater" in mid.lower())
+                    or ("with_cheater" in src_p_low)
                 )
                 if is_cheater_lobby or sp == "test_esp":
                     continue
@@ -1124,6 +1188,16 @@ def evaluate_shards(
     else:
         nuis_src = "uniform" if (world_model is None) else "trained_models"
 
+    if account_scores_out is not None:
+        atomic_write_json(
+            account_scores_out,
+            {
+                "method": method,
+                "nuisance_source": nuis_src,
+                "accounts": exported_account_rows,
+            },
+        )
+
     return {
         "mode": manifest.get("mode", "unknown"),
         "method": method,
@@ -1133,6 +1207,7 @@ def evaluate_shards(
         "splits": per_split_metrics,
         "split_conformal_by_domain": conformal_report,
         "trajectory_bank_keys": len(traj_bank._bank),
+        "account_scores_path": str(account_scores_out) if account_scores_out is not None else "",
     }
 
 
@@ -1149,8 +1224,12 @@ def run_experiments_matrix(
     eval_splits: tuple[str, ...] | None = None,
     out_path: Path | None = None,
     strict_ablations: bool = False,
+    allow_incomplete_checkpoint: bool = False,
+    only_ablations: tuple[str, ...] | None = None,
+    resume_results: bool = True,
+    max_eval_matches: int | None = None,
 ) -> dict[str, Any]:
-    """Execute `configs/experiments.yaml`, failing closed & flushing incrementally per ablation."""
+    """Execute `configs/experiments.yaml`, failing closed, resumable & flushing per ablation."""
     manifest = json.loads((shards_dir / "split_manifest.json").read_text(encoding="utf-8"))
     verify_manifest_sha256(manifest, require_complete=True)
     manifest_step_hz = int(manifest.get("config_step_hz", cfg.step_hz))
@@ -1161,11 +1240,27 @@ def run_experiments_matrix(
     abl_list = (
         raw_abl if isinstance(raw_abl, list) else [{"name": k, **v} for k, v in raw_abl.items()]
     )
+    if only_ablations:
+        only_set = set(only_ablations)
+        abl_list = [it for it in abl_list if str(it["name"]) in only_set]
     valid_fields = {f.name for f in dataclasses.fields(EAuditConfig)}
     results: dict[str, Any] = {}
+    if resume_results and out_path is not None and out_path.is_file():
+        try:
+            prev_out = json.loads(out_path.read_text(encoding="utf-8"))
+            if isinstance(prev_out, dict) and isinstance(prev_out.get("ablation_results"), dict):
+                results.update(prev_out["ablation_results"])
+        except (OSError, json.JSONDecodeError):
+            results = {}
 
     for item in abl_list:
         name = str(item["name"])
+        if (
+            resume_results
+            and isinstance(results.get(name), dict)
+            and results[name].get("status") == "executed"
+        ):
+            continue
         ov = {k: v for k, v in dict(item.get("overrides", {})).items() if k in valid_fields}
         c_ab = dataclasses.replace(cfg, **ov) if ov else cfg
         use_ac = bool(item.get("use_acoustics", True))
@@ -1229,6 +1324,11 @@ def run_experiments_matrix(
                         atomic_write_json(out_path, {"ablation_results": results})
                     continue
 
+        acct_out = (
+            out_path.with_name(f"{out_path.stem}_{name}_accounts.json")
+            if out_path is not None
+            else None
+        )
         res = evaluate_shards(
             shards_dir=ab_shards,
             cfg=c_ab,
@@ -1242,6 +1342,9 @@ def run_experiments_matrix(
             annotations_path=annotations_path,
             device_arg=device_arg,
             pvs_cache_dir=pvs_cache_dir,
+            allow_incomplete_checkpoint=allow_incomplete_checkpoint,
+            account_scores_out=acct_out,
+            max_eval_matches=max_eval_matches,
         )
         res["status"] = "executed"
         res["step_hz"] = c_ab.step_hz
@@ -1264,8 +1367,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cal-contamination", type=float, default=0.0)
     parser.add_argument("--method", type=str, default="copula_sinkhorn")
     parser.add_argument("--experiments-yaml", type=str, default=None)
+    parser.add_argument("--only", type=str, default=None, help="Comma-separated ablation names.")
+    parser.add_argument("--max-eval-matches", type=int, default=None)
+    parser.add_argument("--no-resume-results", action="store_true")
     parser.add_argument("--strict-ablations", action="store_true")
+    parser.add_argument("--allow-incomplete-checkpoint", action="store_true")
     parser.add_argument("--out", type=str, default=None)
+    parser.add_argument("--account-scores-out", type=str, default=None)
     parser.add_argument("--device", type=str, default="cpu")
     args = parser.parse_args(argv)
 
@@ -1280,8 +1388,16 @@ def main(argv: list[str] | None = None) -> int:
     pvs_dir = Path(args.pvs_cache_dir) if args.pvs_cache_dir else None
     ann_p = Path(args.annotations_json) if args.annotations_json else None
     out_p = Path(args.out) if args.out else None
+    acct_p = (
+        Path(args.account_scores_out)
+        if args.account_scores_out
+        else (out_p.with_name(f"{out_p.stem}_accounts.json") if out_p is not None else None)
+    )
     req_splits = (
         tuple(s.strip() for s in args.splits.split(",") if s.strip()) if args.splits else None
+    )
+    only_abls = (
+        tuple(s.strip() for s in args.only.split(",") if s.strip()) if args.only else None
     )
 
     if args.experiments_yaml and Path(args.experiments_yaml).is_file():
@@ -1297,6 +1413,10 @@ def main(argv: list[str] | None = None) -> int:
             eval_splits=req_splits,
             out_path=out_p,
             strict_ablations=args.strict_ablations,
+            allow_incomplete_checkpoint=args.allow_incomplete_checkpoint,
+            only_ablations=only_abls,
+            resume_results=not args.no_resume_results,
+            max_eval_matches=args.max_eval_matches,
         )
     else:
         payload = evaluate_shards(
@@ -1309,6 +1429,9 @@ def main(argv: list[str] | None = None) -> int:
             annotations_path=ann_p,
             device_arg=args.device,
             pvs_cache_dir=pvs_dir,
+            allow_incomplete_checkpoint=args.allow_incomplete_checkpoint,
+            account_scores_out=acct_p,
+            max_eval_matches=args.max_eval_matches,
         )
 
     if out_p is not None:

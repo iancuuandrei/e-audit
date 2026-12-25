@@ -359,28 +359,73 @@ def audit_round_path_a(
     obs_slots = tuple((obs_l + [-1] * 5)[:5])
     en_slots = tuple((en_l + [-1] * 5)[:5])
 
-    vis_slots = obs_slots if team_union else (obs_slots[0], -1, -1, -1, -1)
-    team_sees = compute_team_visibility_mask(
-        rnd, map_ctx, cfg, observer_slots=vis_slots, enemy_slots=en_slots
-    )
     ac_model = acoustic_model if acoustic_model is not None else AcousticObservationModel()
-    cues, cue_tensor = _collect_listener_cues(
-        rnd,
-        map_ctx,
-        ac_model,
-        player_areas=player_areas,
-        observer_slots=vis_slots,
-        enemy_slots=en_slots,
-        seed=seed,
-    )
-
-    views = build_separated_round_views(
-        rnd,
-        observer_team=observer_team,
-        player_areas=player_areas,
-        team_sees_enemy=team_sees,
-        acoustic_cues=cue_tensor,
-    )
+    if team_union:
+        team_sees = compute_team_visibility_mask(
+            rnd, map_ctx, cfg, observer_slots=obs_slots, enemy_slots=en_slots
+        )
+        cues, cue_tensor = _collect_listener_cues(
+            rnd,
+            map_ctx,
+            ac_model,
+            player_areas=player_areas,
+            observer_slots=obs_slots,
+            enemy_slots=en_slots,
+            seed=seed,
+        )
+        views = build_separated_round_views(
+            rnd,
+            observer_team=observer_team,
+            player_areas=player_areas,
+            team_sees_enemy=team_sees,
+            acoustic_cues=cue_tensor,
+        )
+        solo_views_by_k: dict[int, SeparatedRoundViews] = {}
+        solo_cues_by_k: dict[int, list[AcousticCue]] = {}
+    else:
+        # True solo POV: compute visibility & acoustic cues strictly per individual observer `k`
+        # (NEVER share observer 0's visibility or acoustic cues across teammates!).
+        solo_views_by_k = {}
+        solo_cues_by_k = {}
+        for k_i, ps in enumerate(obs_slots):
+            if ps < 0:
+                continue
+            solo_s = (ps, -1, -1, -1, -1)
+            s_vis = compute_team_visibility_mask(
+                rnd, map_ctx, cfg, observer_slots=solo_s, enemy_slots=en_slots
+            )
+            s_cues, s_ct = _collect_listener_cues(
+                rnd,
+                map_ctx,
+                ac_model,
+                player_areas=player_areas,
+                observer_slots=solo_s,
+                enemy_slots=en_slots,
+                seed=seed + 17 * (k_i + 1),
+            )
+            solo_cues_by_k[k_i] = s_cues
+            solo_views_by_k[k_i] = build_separated_round_views(
+                rnd,
+                observer_team=observer_team,
+                player_areas=player_areas,
+                team_sees_enemy=s_vis,
+                acoustic_cues=s_ct,
+            )
+        if 0 in solo_views_by_k:
+            views = solo_views_by_k[0]
+            cues = solo_cues_by_k[0]
+        else:
+            views = build_separated_round_views(
+                rnd,
+                observer_team=observer_team,
+                player_areas=player_areas,
+                team_sees_enemy=np.zeros((steps, 5), dtype=np.bool_),
+                acoustic_cues=np.zeros((steps, 5, 4), dtype=np.float32),
+            )
+            cues = []
+        vis_slots: tuple[int, ...] = (obs_slots[0], -1, -1, -1, -1)
+    if team_union:
+        vis_slots = obs_slots
 
     if world_model is not None or action_model is not None:
         inferred = infer_round_nuisance_priors(
@@ -473,18 +518,20 @@ def audit_round_path_a(
     for k_idx, p_slot in enumerate(obs_slots):
         if p_slot < 0:
             continue
+        k_views = views if team_union else solo_views_by_k.get(k_idx, views)
+        k_occ_5 = ~k_views.team_visibility_mask
         dec = extract_prospective_decisions(
-            views.player_xyz[:, k_idx],
-            views.player_yaw_deg[:, k_idx],
-            views.player_alive[:, k_idx],
-            views.player_weapon_class[:, k_idx],
-            views.player_reloading[:, k_idx],
-            views.enemy_xyz,
-            views.enemy_alive,
-            occluded_5,
-            player_valid_bits=views.player_valid_bits[:, k_idx],
-            player_vel_xyz=views.player_vel_xyz[:, k_idx],
-            player_utility_thrown=views.player_utility_thrown[:, k_idx],
+            k_views.player_xyz[:, k_idx],
+            k_views.player_yaw_deg[:, k_idx],
+            k_views.player_alive[:, k_idx],
+            k_views.player_weapon_class[:, k_idx],
+            k_views.player_reloading[:, k_idx],
+            k_views.enemy_xyz,
+            k_views.enemy_alive,
+            k_occ_5,
+            player_valid_bits=k_views.player_valid_bits[:, k_idx],
+            player_vel_xyz=k_views.player_vel_xyz[:, k_idx],
+            player_utility_thrown=k_views.player_utility_thrown[:, k_idx],
             num_action_bins=j_bins,
             num_dist_bins=d_bins,
             num_rotation_bins=r_bins,

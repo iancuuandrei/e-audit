@@ -43,7 +43,9 @@ from e_audit.models.enemy_world import (
 )
 from e_audit.physics.maps import MapContext, load_awpy_map_context
 from e_audit.runtime.checkpointing import (
+    capture_rng_state,
     load_latest_verified_checkpoint,
+    restore_rng_state,
     save_atomic_checkpoint,
 )
 from e_audit.runtime.resilient_io import atomic_write_json
@@ -388,6 +390,8 @@ def _evaluate_validation_entries(
     selected = _select_stratified_val_entries(val_entries, max_val_shards)
     was_w_train = world_model.training
     was_a_train = action_model.training
+    # Preserve RNG state so stochastic SIGReg in validation NEVER shifts training RNG on resume!
+    saved_rng = capture_rng_state()
     world_model.eval()
     action_model.eval()
     totals: dict[str, list[float]] = {
@@ -446,6 +450,7 @@ def _evaluate_validation_entries(
     finally:
         world_model.train(was_w_train)
         action_model.train(was_a_train)
+        restore_rng_state(saved_rng)
     return {k: round(float(np.mean(v)), 5) for k, v in totals.items() if v}
 
 
@@ -464,6 +469,7 @@ def train_path_a(
     resume_mode: str = "auto",
     save_every: int = 10,
     eval_every: int = 0,
+    log_every: int = 50,
     seed: int | None = None,
     max_consecutive_nans: int = 8,
     max_consecutive_ooms: int = 8,
@@ -536,6 +542,8 @@ def train_path_a(
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     world_ckpt = checkpoint_dir / "world_latest.pt"
     world_bak = checkpoint_dir / "world_latest.prev.pt"
+    world_best = checkpoint_dir / "world_best.pt"
+    best_val_loss = math.inf
 
     update_steps = 0
     attempt_step = 0
@@ -719,6 +727,16 @@ def train_path_a(
                     }
                 )
 
+                if log_every > 0 and (update_steps % log_every == 0 or update_steps == steps):
+                    el_s = max(1e-6, time.perf_counter() - t_start)
+                    print(
+                        f"[train {update_steps}/{steps}] loss={comps['loss']:.4f} "
+                        f"crf={comps['crf_nll']:.4f} q_sec={comps['q_sec_nll']:.4f} "
+                        f"p_aim={comps['p_aim_nll']:.4f} lr={applied_lr:.2e} "
+                        f"rate={update_steps / el_s:.2f} step/s",
+                        flush=True,
+                    )
+
                 if (update_steps % max(1, save_every) == 0) or (update_steps == steps):
                     save_atomic_checkpoint(
                         world_ckpt,
@@ -735,6 +753,8 @@ def train_path_a(
                         extra_meta={
                             "scheduler_total_steps": sched_total,
                             "scheduler_warmup_steps": sched_warmup,
+                            "target_updates": int(steps),
+                            "completed_target_updates": bool(update_steps >= steps),
                         },
                         sample_gen=sample_gen,
                         scaler=scaler,
@@ -751,7 +771,7 @@ def train_path_a(
                 raise
             continue
 
-        # Run periodic validation OUTSIDE the step try/except (with isolated OOM handling!)
+        # Run periodic validation OUTSIDE the step try/except (with isolated OOM & RNG safety!)
         if eval_every > 0 and (update_steps % eval_every == 0) and val_entries:
             try:
                 vm = _evaluate_validation_entries(
@@ -759,11 +779,43 @@ def train_path_a(
                 )
                 if vm:
                     val_history.append({"update_steps": float(update_steps), **vm})
+                    v_loss = float(vm.get("val_loss", math.inf))
+                    print(
+                        f"[val {update_steps}/{steps}] val_loss={v_loss:.4f} "
+                        f"val_q_sec={vm.get('val_q_sec_nll', 0.0):.4f} "
+                        f"val_p_aim={vm.get('val_p_aim_nll', 0.0):.4f}",
+                        flush=True,
+                    )
+                    if math.isfinite(v_loss) and v_loss < best_val_loss:
+                        best_val_loss = v_loss
+                        save_atomic_checkpoint(
+                            world_best,
+                            model=joint_wrapper,
+                            optimizer=optimizer,
+                            scheduler=scheduler,
+                            base_lrs=base_lrs,
+                            cfg=cfg,
+                            step=attempt_step,
+                            update_steps=update_steps,
+                            epoch=0,
+                            split_manifest_sha256=split_sha,
+                            metrics=vm,
+                            extra_meta={
+                                "scheduler_total_steps": sched_total,
+                                "scheduler_warmup_steps": sched_warmup,
+                                "target_updates": int(steps),
+                                "completed_target_updates": bool(update_steps >= steps),
+                                "best_val_loss": v_loss,
+                            },
+                            sample_gen=sample_gen,
+                            scaler=scaler,
+                        )
             except torch.OutOfMemoryError:
                 if device.type == "cuda":
                     torch.cuda.empty_cache()
                 gc.collect()
 
+    completed_ok = bool(update_steps >= steps)
     if update_steps != last_saved_update or not world_ckpt.is_file():
         save_atomic_checkpoint(
             world_ckpt,
@@ -780,21 +832,52 @@ def train_path_a(
             extra_meta={
                 "scheduler_total_steps": sched_total,
                 "scheduler_warmup_steps": sched_warmup,
+                "target_updates": int(steps),
+                "completed_target_updates": completed_ok,
             },
             sample_gen=sample_gen,
             scaler=scaler,
             backup_path=world_bak,
         )
 
-    final_val = (
-        _evaluate_validation_entries(
-            world_model, action_model, cfg, shards_dir, val_entries, _get_graph, device
-        )
-        if val_entries
-        else {}
-    )
+    final_val: dict[str, float] = {}
+    if val_entries:
+        try:
+            final_val = _evaluate_validation_entries(
+                world_model, action_model, cfg, shards_dir, val_entries, _get_graph, device
+            )
+            if final_val:
+                v_loss = float(final_val.get("val_loss", math.inf))
+                if math.isfinite(v_loss) and v_loss < best_val_loss:
+                    best_val_loss = v_loss
+                    save_atomic_checkpoint(
+                        world_best,
+                        model=joint_wrapper,
+                        optimizer=optimizer,
+                        scheduler=scheduler,
+                        base_lrs=base_lrs,
+                        cfg=cfg,
+                        step=attempt_step,
+                        update_steps=update_steps,
+                        epoch=0,
+                        split_manifest_sha256=split_sha,
+                        metrics=final_val,
+                        extra_meta={
+                            "scheduler_total_steps": sched_total,
+                            "scheduler_warmup_steps": sched_warmup,
+                            "target_updates": int(steps),
+                            "completed_target_updates": completed_ok,
+                            "best_val_loss": v_loss,
+                        },
+                        sample_gen=sample_gen,
+                        scaler=scaler,
+                    )
+        except torch.OutOfMemoryError:
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            gc.collect()
+            final_val = {"val_oom": 1.0}
 
-    completed_ok = bool(update_steps >= steps)
     summary = {
         "mode": manifest.get("mode", "unknown"),
         "completed_target_updates": completed_ok,
@@ -808,6 +891,8 @@ def train_path_a(
         "world_params": count_parameters(world_model),
         "action_params": count_parameters(action_model),
         "joint_checkpoint": str(world_ckpt),
+        "best_checkpoint": str(world_best) if world_best.is_file() else "",
+        "best_val_loss": None if not math.isfinite(best_val_loss) else round(best_val_loss, 5),
         "val_metrics": final_val,
         "val_history": val_history,
         "history_tail": history[-5:],
@@ -836,6 +921,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--resume", type=str, default="auto", choices=("auto", "never", "required"))
     parser.add_argument("--save-every", type=int, default=10)
     parser.add_argument("--eval-every", type=int, default=0)
+    parser.add_argument("--log-every", type=int, default=50)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--jepa-aux-weight", type=float, default=None)
     parser.add_argument("--sigreg-weight", type=float, default=None)
@@ -872,13 +958,15 @@ def main(argv: list[str] | None = None) -> int:
         resume_mode=args.resume,
         save_every=args.save_every,
         eval_every=args.eval_every,
+        log_every=args.log_every,
         seed=args.seed,
         pvs_cache_dir=Path(args.pvs_cache_dir) if args.pvs_cache_dir else None,
     )
     print(json.dumps(summary, indent=2))
-    # Fail loudly (exit code 2) if target updates were NOT completed (unless cleanly interrupted)!
-    if not summary["completed_target_updates"] and not summary["interrupted_by_signal"]:
-        return 2
+    # Fail loudly on ANY incomplete training (including preemption!) so downstream locked
+    # evaluation NEVER runs on a partial checkpoint (closes GPT R3 P0.3!).
+    if not summary["completed_target_updates"]:
+        return 130 if summary["interrupted_by_signal"] else 2
     return 0
 
 

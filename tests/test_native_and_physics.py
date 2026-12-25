@@ -297,6 +297,17 @@ def test_ffbs_log_domain_underflow_e_inf_centering_and_ecrt_inconsistency_surfac
     assert res_rev.gamma is not None and np.allclose(res_rev.gamma, 0.5, atol=1e-9)
     assert set(np.unique(res_rev.node_trajs[:, 0]).tolist()) == {0, 1}
 
+    # 1a-bis) GPT R3 P1 cumulative underflow ([0,25]x30 + [25,0]x30 -> exact -750, NOT -750.693!)
+    pot_cum = np.array([[0.0, 25.0]] * 30 + [[25.0, 0.0]] * 30, dtype=np.float64)
+    for use_native in (True, False):
+        res_cum = sm.sample_ffbs(
+            pot_cum, num_samples=64, return_gamma=True, use_native=use_native, seed=13
+        )
+        assert not res_cum.inconsistent
+        assert abs(res_cum.log_z - (-750.0)) < 1e-6
+        assert res_cum.gamma is not None and np.allclose(res_cum.gamma, 0.5, atol=1e-9)
+        assert set(np.unique(res_cum.node_trajs[:, 0]).tolist()) == {0, 1}
+
     # 1b) Hard pin after 4 steep rows: exact log-domain backward gamma[0, 1] == 1.0!
     pot_pin = np.array([[0.0, 250.0]] * 4, dtype=np.float64)
     for use_native in (True, False):

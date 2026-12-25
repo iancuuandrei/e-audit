@@ -209,6 +209,7 @@ def save_atomic_checkpoint(
         if tmp.exists():
             tmp.unlink(missing_ok=True)
 
+    extra_m = dict(extra_meta or {})
     receipt = {
         "checkpoint": dest.name,
         "sha256": sha256_file(dest),
@@ -216,6 +217,8 @@ def save_atomic_checkpoint(
         "split_manifest_sha256": payload["split_manifest_sha256"],
         "step": int(step),
         "update_steps": int(payload["update_steps"]),
+        "target_updates": int(extra_m.get("target_updates", payload["update_steps"])),
+        "completed_target_updates": bool(extra_m.get("completed_target_updates", True)),
         "epoch": int(epoch),
         "saved_utc": payload["saved_utc"],
     }
@@ -274,7 +277,15 @@ def load_verified_checkpoint(
     if scheduler is not None and "scheduler" in payload:
         scheduler.load_state_dict(payload["scheduler"])
     if scaler is not None and "scaler" in payload:
-        scaler.load_state_dict(payload["scaler"])
+        sc_state = payload["scaler"]
+        # Cross-GPU BF16 -> FP16 safety: BF16 saves an empty `{}` GradScaler dict; only load when
+        # the saved dict is non-empty and the target scaler is enabled!
+        if (
+            isinstance(sc_state, dict)
+            and len(sc_state) > 0
+            and (not hasattr(scaler, "is_enabled") or bool(scaler.is_enabled()))
+        ):
+            scaler.load_state_dict(sc_state)
     if "rng_state" in payload and isinstance(payload["rng_state"], dict):
         restore_rng_state(payload["rng_state"], sample_gen=sample_gen)
     return payload

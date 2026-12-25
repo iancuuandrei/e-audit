@@ -54,6 +54,7 @@ def build_series_disjoint_pro_splits(
     held_out_map: str = "de_nuke",
     quarantined_series: tuple[str, ...] = ("2399376",),
     dev_fraction_mod: int = 10,
+    require_known_maps: bool = True,
 ) -> list[MatchSplitRecord]:
     """Assign deduplicated CounterStrike-Dataset matches to leakage-proof series-disjoint splits.
 
@@ -98,6 +99,17 @@ def build_series_disjoint_pro_splits(
     for sid in sorted(series_groups.keys()):
         group = series_groups[sid]
         maps = {str(g.get("map") or g.get("map_name") or "").strip().lower() for g in group}
+        if require_known_maps and ("" in maps or "unknown" in maps):
+            missing_ids = [
+                str(g["match_id"])
+                for g in group
+                if str(g.get("map") or g.get("map_name") or "").strip().lower() in ("", "unknown")
+            ]
+            raise ValueError(
+                f"Missing authoritative map_name in series {sid!r} for matches {missing_ids[:5]}; "
+                "refusing to freeze splits before map provenance is joined (prevents held-out map "
+                f"{held_out_map!r} leakage into train!)."
+            )
         pub_splits = {str(g.get("split") or "").strip().lower() for g in group}
 
         if sid in quarantine_set:
@@ -195,9 +207,16 @@ def build_cs2cd_eval_splits(
     return records
 
 
-def assert_zero_series_leakage(records: list[MatchSplitRecord]) -> None:
-    """Assert that no `series_id` appears in two distinct partitions."""
+def assert_zero_series_leakage(
+    records: list[MatchSplitRecord],
+    *,
+    held_out_map: str = "de_nuke",
+    quarantined_series: tuple[str, ...] = ("2399376",),
+) -> None:
+    """Assert zero series overlap, zero unknown maps, and zero held-out/quarantine leakage."""
     seen: dict[str, str] = {}
+    held_low = held_out_map.strip().lower()
+    quar_set = set(quarantined_series)
     for rec in records:
         prev = seen.get(rec.series_id)
         if prev is not None and prev != rec.partition:
@@ -206,3 +225,16 @@ def assert_zero_series_leakage(records: list[MatchSplitRecord]) -> None:
                 f"{prev!r} and {rec.partition!r}!"
             )
         seen[rec.series_id] = rec.partition
+        m_low = rec.map_name.strip().lower()
+        if rec.series_id in quar_set and rec.partition != "quarantine":
+            raise AssertionError(
+                f"Quarantined series {rec.series_id!r} leaked into {rec.partition!r}!"
+            )
+        if (
+            held_low
+            and m_low == held_low
+            and rec.partition not in ("ood_map_test", "quarantine")
+        ):
+            raise AssertionError(
+                f"Held-out map {held_low!r} match {rec.match_id!r} leaked into {rec.partition!r}!"
+            )

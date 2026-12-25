@@ -726,10 +726,9 @@ def extract_prospective_decisions(
         j_star = int(cand_indices[best_local])
         dist_prev = float(dists_prev[best_local])
 
-        # Target enemy world-compass bearing from fixed pre-decision observer pose `p_xyz[t - 1]`
-        # Uses enemy position at `t` if alive & finite, else `t - 1` (independent of A_t!)
-        use_cur_e = bool(e_al[t, j_star]) and bool(np.all(np.isfinite(e_xyz[t, j_star, :2])))
-        e_xy = e_xyz[t, j_star, :2] if use_cur_e else e_xyz[prev, j_star, :2]
+        # Target enemy world-compass bearing frozen STRICTLY at pre-decision cutoff `t - 1`
+        # (ZERO dependency on `e_al[t]` or `e_xyz[t]` -> eliminates survival outcome feedback!).
+        e_xy = e_xyz[prev, j_star, :2]
         dx_e = float(e_xy[0] - p_xyz[prev, 0])
         dy_e = float(e_xy[1] - p_xyz[prev, 1])
         enemy_sec = (
@@ -767,19 +766,15 @@ def extract_prospective_decisions(
             rdy_acts.append(1 if cur_ready else 0)
             rdy_ens.append(dist_bin)
 
-        # Evaluate ALL occluded enemies in `cand_e(t - 1)` at `t` (fallback `t - 1` if dead)
+        # Evaluate ALL occluded enemies in `cand_e(t - 1)` frozen STRICTLY at cutoff `t - 1`
+        # (ZERO current-step survival/movement feedback into hidden target `X_t`!).
         if p_vel is not None:
             prev_vel_ok = (int(vbits[prev]) & VALID_VEL) != 0 and bool(
                 np.all(np.isfinite(p_vel[prev, :2]))
             )
             if prev_vel_ok:
-                # Channel 2: Macro movement/rotation vs hidden enemy mass centroid
-                cand_pts = np.empty((cand_indices.shape[0], 3), dtype=np.float64)
-                for ci, j_idx in enumerate(cand_indices.tolist()):
-                    if bool(e_al[t, j_idx]) and bool(np.all(np.isfinite(e_xyz[t, j_idx]))):
-                        cand_pts[ci] = e_xyz[t, j_idx]
-                    else:
-                        cand_pts[ci] = e_xyz[prev, j_idx]
+                # Channel 2: Macro movement/rotation vs hidden enemy mass centroid at `t - 1`
+                cand_pts = e_xyz[prev, cand_indices]
                 centroid_xy = np.mean(cand_pts[:, :2], axis=0)
                 cdx = float(centroid_xy[0] - p_xyz[prev, 0])
                 cdy = float(centroid_xy[1] - p_xyz[prev, 1])

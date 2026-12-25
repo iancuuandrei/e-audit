@@ -81,6 +81,7 @@ _CS2CD_REQUIRED_COLS: tuple[str, ...] = (
     "is_silencer_on",
     "health",
     "armor_value",
+    "balance",
     "current_equip_value",
     "is_bomb_planted",
     "which_bomb_zone",
@@ -753,7 +754,9 @@ def load_cs2cd_match_json_and_parquet(
             health[t_idx, p_idx] = np.clip(hl, 0, 32767).astype(np.int16)
             ar, _ = _col_i64_with_mask(sub_v, "armor_value", 0)
             armor[t_idx, p_idx] = np.clip(ar, 0, 32767).astype(np.int16)
-            eq, _ = _col_i64_with_mask(sub_v, "current_equip_value", 0)
+            # Harmonize economy feature across CS-1K and CS2CD: prefer cash `balance` on BOTH!
+            eq_col_cs = "balance" if "balance" in sub_v.columns else "current_equip_value"
+            eq, _ = _col_i64_with_mask(sub_v, eq_col_cs, 0)
             equip[t_idx, p_idx] = np.clip(eq, 0, 100000).astype(np.int32)
 
             wids, m_wid = _col_i64_with_mask(sub_v, "item_def_idx", 0)
@@ -1205,7 +1208,7 @@ def load_counterstrike1k_match_parquets(
             ar_col = "armor_value" if "armor_value" in sub_v.columns else "armor"
             ar, _ = _col_i64_with_mask(sub_v, ar_col, 0)
             armor[t_idx, p_idx] = np.clip(ar, 0, 32767).astype(np.int16)
-            eq_col = "equipment_value" if "equipment_value" in sub_v.columns else "balance"
+            eq_col = "balance" if "balance" in sub_v.columns else "equipment_value"
             eq, _ = _col_i64_with_mask(sub_v, eq_col, 0)
             equip[t_idx, p_idx] = np.clip(eq, 0, 100000).astype(np.int32)
 

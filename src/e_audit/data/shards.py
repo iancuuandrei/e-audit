@@ -25,6 +25,8 @@ from numpy.typing import NDArray
 
 from e_audit.data.schema import VALID_POS, CanonicalRound
 
+SHARD_SCHEMA_VERSION: int = 2
+
 
 def compute_manifest_sha256(manifest: dict[str, Any]) -> str:
     """Compute canonical SHA-256 of a `split_manifest.json` body excluding its hash field."""
@@ -319,6 +321,7 @@ def save_shard_npz(path: str | Path, views: SeparatedRoundViews, meta: dict[str,
     full_meta = dict(meta)
     full_meta["observer_ids"] = list(views.observer_ids)
     full_meta["observer_slots"] = list(views.observer_slots)
+    full_meta["shard_schema_version"] = SHARD_SCHEMA_VERSION
     np.savez_compressed(
         dest,
         team_features=views.team_features.astype(np.float16),
@@ -351,31 +354,42 @@ def load_verified_shard_tensors(
     *,
     expected_sha256: str | None = None,
     expected_split: str | None = None,
+    require_sha256: bool = True,
+    require_schema_v2: bool = True,
 ) -> dict[str, Any]:
-    """Load one `.npz` shard after strictly verifying its SHA-256 digest and embedded split!"""
+    """Load one `.npz` shard after strictly verifying SHA-256, embedded split & schema version!"""
     p = Path(path)
-    if expected_sha256 is not None:
-        exp = str(expected_sha256).strip()
-        if not exp:
-            raise ValueError(f"Missing expected shard_sha256 for {p}")
+    exp = str(expected_sha256 or "").strip()
+    if require_sha256 and not exp:
+        raise ValueError(f"Missing required shard_sha256 for {p}")
+    if exp:
         actual = sha256_shard_file(p)
         if actual != exp:
             raise ValueError(
                 f"Shard content tamper/mismatch for {p}: expected sha256={exp}, got {actual}"
             )
-    tensors = load_shard_tensors(p)
-    if expected_split is not None:
-        meta = tensors.get("meta", {}) if isinstance(tensors.get("meta"), dict) else {}
-        stored_split = str(meta.get("split", "")).strip()
-        if stored_split and stored_split != str(expected_split).strip():
+    tensors = load_shard_tensors(p, require_utility_field=require_schema_v2)
+    meta = tensors.get("meta", {}) if isinstance(tensors.get("meta"), dict) else {}
+    if require_schema_v2:
+        ver = int(meta.get("shard_schema_version", 1))
+        if ver < SHARD_SCHEMA_VERSION:
             raise ValueError(
-                f"Shard split mismatch for {p}: manifest expects {expected_split!r}, "
+                f"Legacy shard schema v{ver} < v{SHARD_SCHEMA_VERSION} for {p}; "
+                "rebuild shards with `prepare_shards.py` so macro/utility tensors are authentic!"
+            )
+    if expected_split is not None:
+        stored_split = str(meta.get("split", "")).strip()
+        if not stored_split or stored_split != str(expected_split).strip():
+            raise ValueError(
+                f"Shard split mismatch or missing for {p}: manifest expects {expected_split!r}, "
                 f"but shard metadata says {stored_split!r}"
             )
     return tensors
 
 
-def load_shard_tensors(path: str | Path) -> dict[str, Any]:
+def load_shard_tensors(
+    path: str | Path, *, require_utility_field: bool = False
+) -> dict[str, Any]:
     """Load one `.npz` shard into PyTorch CPU tensors + parsed `meta` dictionary."""
     with np.load(path, allow_pickle=False) as data:
         raw_meta = str(data["meta_json"].item()) if "meta_json" in data else "{}"
@@ -384,11 +398,15 @@ def load_shard_tensors(path: str | Path) -> dict[str, Any]:
         except json.JSONDecodeError:
             meta = {}
         p_rel_arr = data["player_reloading"].astype(np.bool_)
-        p_util_arr = (
-            data["player_utility_thrown"].astype(np.bool_)
-            if "player_utility_thrown" in data
-            else np.zeros_like(p_rel_arr, dtype=np.bool_)
-        )
+        if "player_utility_thrown" not in data:
+            if require_utility_field:
+                raise ValueError(
+                    f"Shard {path} is missing `player_utility_thrown` (legacy v1 shard); "
+                    "rebuild shards so utility throws are not silently erased!"
+                )
+            p_util_arr = np.zeros_like(p_rel_arr, dtype=np.bool_)
+        else:
+            p_util_arr = data["player_utility_thrown"].astype(np.bool_)
         return {
             "team_features": torch.from_numpy(data["team_features"].astype(np.float32)),
             "public_features": torch.from_numpy(data["public_features"].astype(np.float32)),
