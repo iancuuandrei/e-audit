@@ -274,6 +274,7 @@ def prepare_real_local_shards(
     acoustic_calibration_path: Path | None = None,
     max_matches: int | None = None,
     allow_unverified_pro_metadata: bool = False,
+    include_metadata_extras: bool = False,
     resume: bool = True,
 ) -> Path:
     """Convert real local CounterStrike-1K/10K & CS2CD Parquets into frozen verified shards."""
@@ -307,6 +308,7 @@ def prepare_real_local_shards(
     eval_annotations: dict[str, Any] = {}
     ann_path = out_dir / "cs2cd_eval_annotations_DO_NOT_TRAIN.json"
     done_matches: set[tuple[str, str]] = set()
+    skipped_not_in_manifest = 0
 
     # Resumable shard preparation (Opus R3 P1): reload verified existing entries & skip done matches
     existing_mp = out_dir / "split_manifest.json"
@@ -365,6 +367,7 @@ def prepare_real_local_shards(
             if acoustic_calibration_path
             else "",
             "skipped_unsupported_maps": skipped_unsupported_maps,
+            "skipped_not_in_manifest": int(skipped_not_in_manifest),
             "entries": manifest_entries,
         }
         mp = _write_manifest(out_dir, manifest_body, status=status)
@@ -471,6 +474,39 @@ def prepare_real_local_shards(
                         "in_01k": bool(r.get("in_01k", meta_j.get("in_01k", False))),
                     }
                 )
+            if include_metadata_extras and pro_meta_rows:
+                seen_full_mids = {str(x["match_id"]) for x in norm_full_rows}
+                for rm in pro_meta_rows:
+                    mid_m = _norm_match_id_val(
+                        rm.get("match_id") or rm.get("demo_id") or rm.get("match_hash") or ""
+                    )
+                    if not mid_m or mid_m in seen_full_mids:
+                        continue
+                    seen_full_mids.add(mid_m)
+                    m_res = (
+                        str(
+                            rm.get("map_name")
+                            or rm.get("map")
+                            or hive_map_by_mid.get(mid_m)
+                            or ""
+                        )
+                        .strip()
+                        .lower()
+                    )
+                    if m_res in ("", "unknown") and not allow_unverified_pro_metadata:
+                        continue
+                    norm_full_rows.append(
+                        {
+                            "match_id": mid_m,
+                            "map_name": m_res or "unknown",
+                            "hltv_url": str(rm.get("hltv_url") or "").strip(),
+                            "series_id": str(rm.get("series_id") or "").strip(),
+                            "split": str(rm.get("split") or "").strip().lower(),
+                            "release": str(rm.get("release") or "10k").strip().lower(),
+                            "in_01k": bool(rm.get("in_01k", False)),
+                        }
+                    )
+
             full_recs = build_series_disjoint_pro_splits(
                 norm_full_rows,
                 held_out_map=cfg.held_out_map,
@@ -502,13 +538,15 @@ def prepare_real_local_shards(
                 },
             )
 
-        pro_dirs = all_pro_dirs[:max_matches] if max_matches is not None else all_pro_dirs
-
+        # Match local directories against frozen manifest BEFORE slicing `max_matches`!
+        # When an authoritative `--pro-manifest` was supplied, skip unrequested extra folders
+        # (e.g. 2,486 10K Dust2 dirs sharing HLTV series with 1K!) unless
+        # `--include-metadata-extras` unified them into `frozen_rec_by_mid` above.
         local_recs: list[MatchSplitRecord] = []
         dir_by_id: dict[str, Path] = {}
         fallback_rows: list[dict[str, Any]] = []
 
-        for d in pro_dirs:
+        for d in all_pro_dirs:
             hive_map, hive_mid = _parse_hive_match_dir(d)
             meta_f = d / "meta.json"
             file_meta: dict[str, Any] = (
@@ -524,9 +562,11 @@ def prepare_real_local_shards(
             mid = _norm_match_id_val(
                 man_row.get("match_id") or man_row.get("demo_id") or mid_cand
             )
-            dir_by_id[mid] = d
 
-            if mid in frozen_rec_by_mid:
+            if frozen_rec_by_mid:
+                if mid not in frozen_rec_by_mid:
+                    skipped_not_in_manifest += 1
+                    continue
                 rec = frozen_rec_by_mid[mid]
                 if (
                     hive_map
@@ -537,10 +577,12 @@ def prepare_real_local_shards(
                         f"Map mismatch for match_id={mid!r}: manifest says {rec.map_name!r} "
                         f"but Hive path says {hive_map!r}!"
                     )
+                dir_by_id[mid] = d
                 local_recs.append(rec)
                 continue
 
-            # Fallback only when no full manifest covered this match
+            dir_by_id[mid] = d
+            # Fallback only when NO full manifest was supplied at all
             meta_j = pro_meta_join_index.get(mid, {})
             mname = (
                 str(
@@ -607,12 +649,40 @@ def prepare_real_local_shards(
             )
             local_recs.extend(fb_recs)
 
-        # Validate COMBINED (manifest + fallback) records together for zero series/Nuke leakage!
+        # Round-robin across maps when `--max-matches` is set so pilots cover ALL maps evenly!
+        if max_matches is not None and len(local_recs) > max_matches:
+            by_map: dict[str, list[MatchSplitRecord]] = {}
+            for rec_i in local_recs:
+                by_map.setdefault(rec_i.map_name, []).append(rec_i)
+            strat_recs: list[MatchSplitRecord] = []
+            m_keys = sorted(by_map.keys())
+            pos_m = 0
+            while len(strat_recs) < max_matches:
+                progressed = False
+                for map_k in m_keys:
+                    lst = by_map[map_k]
+                    if pos_m < len(lst):
+                        strat_recs.append(lst[pos_m])
+                        progressed = True
+                        if len(strat_recs) >= max_matches:
+                            break
+                if not progressed:
+                    break
+                pos_m += 1
+            local_recs = strat_recs
+
+        # Validate COMBINED records for zero series/Nuke leakage!
         assert_zero_series_leakage(
             local_recs,
             held_out_map=cfg.held_out_map,
             quarantined_series=cfg.quarantined_series_ids,
         )
+        if skipped_not_in_manifest > 0:
+            print(
+                f"[prepare pro] matched {len(local_recs)} manifest matches "
+                f"(skipped {skipped_not_in_manifest} extra non-manifest local match dirs).",
+                flush=True,
+            )
 
         for idx_m, rec in enumerate(local_recs):
             if rec.partition == "quarantine":
@@ -765,6 +835,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pvs-cache-dir", type=str, default="data/pvs_cache")
     parser.add_argument("--max-matches", type=int, default=None)
     parser.add_argument("--allow-unverified-pro-metadata", action="store_true")
+    parser.add_argument("--include-metadata-extras", action="store_true")
     parser.add_argument("--no-resume", action="store_true")
     parser.add_argument("--synthetic-smoke", action="store_true")
     parser.add_argument("--rounds-per-split", type=int, default=6)
@@ -788,6 +859,7 @@ def main(argv: list[str] | None = None) -> int:
             else None,
             max_matches=args.max_matches,
             allow_unverified_pro_metadata=args.allow_unverified_pro_metadata,
+            include_metadata_extras=args.include_metadata_extras,
             resume=not args.no_resume,
         )
     print(json.dumps({"manifest": str(mp)}, indent=2))

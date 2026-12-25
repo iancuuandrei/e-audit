@@ -435,6 +435,63 @@ def test_series_disjoint_splits_hive_manifest_and_strict_audio_calibration(tmp_p
             [{"match_id": "m_nuke_nomap", "series_id": "s_nk", "map_name": "", "split": "train"}]
         )
 
+    # Colab live fix: extra 10K local dirs sharing an HLTV series with 1K MUST be skipped when
+    # `--pro-manifest` is supplied (preventing mixed manifest/fallback series leakage!).
+    from prepare_shards import prepare_real_local_shards  # type: ignore[import-not-found]
+
+    raw_pro = tmp_path / "pro_1k_and_10k"
+    m_in = raw_pro / "labels" / "map=de_mirage" / "match=m1k_test"
+    m_extra = raw_pro / "labels" / "map=de_dust2" / "match=m10k_same_series"
+    for md in (m_in, m_extra):
+        md.mkdir(parents=True)
+        pd.DataFrame([{"tick": 0, "player_id": 0, "round_idx": 1}]).to_parquet(
+            md / "states.parquet", index=False
+        )
+        pd.DataFrame([{"tick": 0, "player_id": 0}]).to_parquet(md / "actions.parquet", index=False)
+        pd.DataFrame([{"tick": 0, "round_idx": 1, "event": "round_start"}]).to_parquet(
+            md / "events.parquet", index=False
+        )
+    man_1k = raw_pro / "releases_1k.parquet"
+    meta_all = raw_pro / "metadata_all.parquet"
+    pd.DataFrame(
+        [
+            {
+                "match_id": "m1k_test",
+                "split": "test",
+                "hltv_url": "https://www.hltv.org/matches/2399999/a-vs-b",
+            }
+        ]
+    ).to_parquet(man_1k, index=False)
+    pd.DataFrame(
+        [
+            {
+                "match_id": "m1k_test",
+                "map": "de_mirage",
+                "hltv_url": "https://www.hltv.org/matches/2399999/a-vs-b",
+            },
+            {
+                "match_id": "m10k_same_series",
+                "map": "de_dust2",
+                "hltv_url": "https://www.hltv.org/matches/2399999/a-vs-b",
+            },
+        ]
+    ).to_parquet(meta_all, index=False)
+    # Without our fix this raised `AssertionError: Series leakage detected`!
+    # Now it cleanly skips `m10k_same_series` (raising RuntimeError only for zero rounds in stub).
+    with pytest.raises(RuntimeError, match="Zero shards were produced"):
+        prepare_real_local_shards(
+            tmp_path / "shards_out_test",
+            MODEL_PRESETS["tiny"],
+            local_pro_dir=raw_pro / "labels",
+            local_cs2cd_dir=None,
+            pvs_cache_dir=tmp_path / "pvs",
+            pro_manifest_path=man_1k,
+            pro_metadata_path=meta_all,
+        )
+    frz = json.loads((tmp_path / "shards_out_test" / "frozen_pro_splits.json").read_text())
+    assert list(frz["records"].keys()) == ["m1k_test"]
+    assert frz["records"]["m1k_test"]["partition"] == "test"
+
     # GPT R3 P1: Versioned v2 shards MUST reject missing SHA-256, missing split, or legacy v1!
     arena_v = build_synthetic_smoke_arena()
     legacy_p = tmp_path / "legacy_v1.npz"
