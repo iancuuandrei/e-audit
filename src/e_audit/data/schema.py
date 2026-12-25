@@ -258,6 +258,7 @@ class CanonicalRound:
     smoke_intervals: tuple[SmokeInterval, ...] = ()
     he_intervals: tuple[HEInterval, ...] = ()
     kill_events: tuple[KillEvent, ...] = ()
+    utility_thrown: NDArray[np.bool_] | None = None  # (T, 10) causal grenade weapon_fire
     roster_ids: tuple[str, ...] = ()
     dataset_revision: str = ""
     series_id: str = ""
@@ -298,6 +299,12 @@ class CanonicalRound:
 
     def team_at_step(self, step: int) -> NDArray[np.int8]:
         return np.asarray(self.team_num[step], dtype=np.int8)
+
+    def get_utility_thrown(self) -> NDArray[np.bool_]:
+        """Return causal grenade-throw boolean array `(T, 10)` (zeros if absent)."""
+        if self.utility_thrown is not None:
+            return np.asarray(self.utility_thrown, dtype=np.bool_)
+        return np.zeros((self.num_steps, self.num_players), dtype=np.bool_)
 
 
 def infer_cadence_footsteps(

@@ -33,6 +33,8 @@ TEAM_FEAT_DIM: int = 12
 PUBLIC_FEAT_DIM: int = 8
 ACOUSTIC_CUE_DIM: int = 4
 READINESS_DIST_BINS: int = 6
+MACRO_ROTATION_SECTORS: int = 8
+CLEARING_THREAT_BINS: int = 4
 
 
 def count_parameters(model: nn.Module, *, trainable_only: bool = True) -> int:
@@ -238,6 +240,8 @@ class EnemyWorldNet(nn.Module):
         self.n_roles = cfg.num_roles
         self.num_sector_bins = max(4, cfg.num_action_bins)
         self.num_dist_bins = READINESS_DIST_BINS
+        self.num_rotation_bins = max(4, cfg.num_rotation_bins)
+        self.num_clearing_bins = cfg.num_clearing_threat_bins
 
         self.plan_head = nn.Linear(d, self.k_plans)
         self.role_plan_embed = nn.Parameter(torch.randn(self.k_plans, self.n_roles, d) * 0.02)
@@ -265,8 +269,20 @@ class EnemyWorldNet(nn.Module):
             nn.GELU(),
             nn.Linear(d, self.num_dist_bins),
         )
+        self.macro_sector_head = nn.Sequential(
+            nn.Linear(d * 4, d),
+            nn.GELU(),
+            nn.Linear(d, self.num_rotation_bins),
+        )
+        self.clearing_threat_head = nn.Sequential(
+            nn.Linear(d * 4, d),
+            nn.GELU(),
+            nn.Linear(d, self.num_clearing_bins),
+        )
         self.geo_sector_gain = nn.Parameter(torch.tensor(0.5))
         self.geo_dist_gain = nn.Parameter(torch.tensor(0.5))
+        self.geo_macro_gain = nn.Parameter(torch.tensor(0.5))
+        self.geo_clear_gain = nn.Parameter(torch.tensor(0.5))
 
         # Distinct horizon-conditioned JEPA latent predictors for h in (1, 2, 4)
         self.jepa_horizons: tuple[int, ...] = (1, 2, 4)
@@ -374,8 +390,8 @@ class EnemyWorldNet(nn.Module):
         b_spatial: torch.Tensor,  # (B, V) nonnegative spatial enemy distribution
         map_coords: torch.Tensor,  # (V, 3)
         observer_areas: torch.Tensor,  # (B, T, 5)
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Differentiably project graph belief `b_spatial` into (12 sectors, 6 dist rings)."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Differentiably project graph belief `b_spatial` into all 4 tactical spatial tables."""
         bsz, steps, _ = observer_areas.shape
         v = int(map_coords.shape[0])
         dev = b_spatial.device
@@ -383,21 +399,43 @@ class EnemyWorldNet(nn.Module):
             return (
                 torch.zeros((bsz, steps, 5, self.num_sector_bins), device=dev),
                 torch.zeros((bsz, steps, 5, self.num_dist_bins), device=dev),
+                torch.zeros((bsz, steps, 5, self.num_rotation_bins), device=dev),
+                torch.zeros((bsz, steps, 5, self.num_clearing_bins), device=dev),
             )
         mc = map_coords.float()  # (V, 3)
         valid_obs = (observer_areas >= 0) & (observer_areas < v)
         obs_xyz = mc[observer_areas.clamp(0, v - 1)]  # (B, T, 5, 3)
-        # Relative XY from observer to every map node: (B, T, 5, V, 2)
-        # Keep memory light by looping over T*5 or computing in chunks when V is large
         rel_x = mc[None, None, None, :, 0] - obs_xyz[..., None, 0]  # (B, T, 5, V)
         rel_y = mc[None, None, None, :, 1] - obs_xyz[..., None, 1]  # (B, T, 5, V)
+        rel_z = mc[None, None, None, :, 2] - obs_xyz[..., None, 2]  # (B, T, 5, V)
         dists = torch.hypot(rel_x, rel_y)  # (B, T, 5, V)
+        dists_3d = torch.sqrt((rel_x * rel_x + rel_y * rel_y + rel_z * rel_z).clamp(min=0.0))
         angles_deg = torch.rad2deg(torch.atan2(rel_y, rel_x))
+
         width = 360.0 / float(self.num_sector_bins)
         sec_idx = torch.floor(((angles_deg + 0.5 * width) % 360.0) / width).to(torch.long)
         sec_idx = sec_idx.clamp(0, self.num_sector_bins - 1)
+
+        width_m = 360.0 / float(self.num_rotation_bins)
+        mac_idx = torch.floor(((angles_deg + 0.5 * width_m) % 360.0) / width_m).to(torch.long)
+        mac_idx = mac_idx.clamp(0, self.num_rotation_bins - 1)
+
         dst_idx = torch.floor(dists / (2400.0 / float(self.num_dist_bins))).to(torch.long)
         dst_idx = dst_idx.clamp(0, self.num_dist_bins - 1)
+
+        clr_idx = torch.where(
+            dists_3d <= 650.0,
+            torch.zeros_like(dst_idx),
+            torch.where(
+                dists_3d <= 950.0,
+                torch.ones_like(dst_idx),
+                torch.where(
+                    dists_3d <= 1650.0,
+                    torch.full_like(dst_idx, 2),
+                    torch.full_like(dst_idx, 3),
+                ),
+            ),
+        )
 
         b_exp = b_spatial.float().view(bsz, 1, 1, v).expand(bsz, steps, 5, v)
         sec_prob = torch.zeros(
@@ -406,12 +444,25 @@ class EnemyWorldNet(nn.Module):
         sec_prob.scatter_add_(-1, sec_idx, b_exp)
         dst_prob = torch.zeros((bsz, steps, 5, self.num_dist_bins), device=dev, dtype=torch.float32)
         dst_prob.scatter_add_(-1, dst_idx, b_exp)
+        mac_prob = torch.zeros(
+            (bsz, steps, 5, self.num_rotation_bins), device=dev, dtype=torch.float32
+        )
+        mac_prob.scatter_add_(-1, mac_idx, b_exp)
+        clr_prob = torch.zeros(
+            (bsz, steps, 5, self.num_clearing_bins), device=dev, dtype=torch.float32
+        )
+        clr_prob.scatter_add_(-1, clr_idx, b_exp)
 
         sec_log = torch.log(sec_prob.clamp(min=1e-6))
         dst_log = torch.log(dst_prob.clamp(min=1e-6))
+        mac_log = torch.log(mac_prob.clamp(min=1e-6))
+        clr_log = torch.log(clr_prob.clamp(min=1e-6))
         m_obs = valid_obs.unsqueeze(-1)
-        return torch.where(m_obs, sec_log, torch.zeros_like(sec_log)), torch.where(
-            m_obs, dst_log, torch.zeros_like(dst_log)
+        return (
+            torch.where(m_obs, sec_log, torch.zeros_like(sec_log)),
+            torch.where(m_obs, dst_log, torch.zeros_like(dst_log)),
+            torch.where(m_obs, mac_log, torch.zeros_like(mac_log)),
+            torch.where(m_obs, clr_log, torch.zeros_like(clr_log)),
         )
 
     def compute_path_log_likelihoods(
@@ -646,14 +697,18 @@ class EnemyWorldNet(nn.Module):
         )
         tactical_sector_logits = self.tactical_sector_head(player_ctx).float()
         tactical_dist_logits = self.tactical_dist_head(player_ctx).float()
+        macro_sector_logits = self.macro_sector_head(player_ctx).float()
+        clearing_threat_logits = self.clearing_threat_head(player_ctx).float()
 
         # Add differentiable geometric projection of graph spatial belief when map_coords available
         if map_coords is not None and v > 0:
-            geo_sec, geo_dst = self._project_spatial_belief_to_bins(
+            geo_sec, geo_dst, geo_mac, geo_clr = self._project_spatial_belief_to_bins(
                 b_spatial, map_coords, observer_areas
             )
             tactical_sector_logits = tactical_sector_logits + self.geo_sector_gain * geo_sec
             tactical_dist_logits = tactical_dist_logits + self.geo_dist_gain * geo_dst
+            macro_sector_logits = macro_sector_logits + self.geo_macro_gain * geo_mac
+            clearing_threat_logits = clearing_threat_logits + self.geo_clear_gain * geo_clr
 
         out: dict[str, torch.Tensor] = {
             "area_keys": area_keys,
@@ -665,6 +720,8 @@ class EnemyWorldNet(nn.Module):
             "init_log_probs": init_log_p,
             "tactical_sector_logits": tactical_sector_logits,
             "tactical_dist_logits": tactical_dist_logits,
+            "macro_sector_logits": macro_sector_logits,
+            "clearing_threat_logits": clearing_threat_logits,
         }
         if self.cfg.jepa_aux_weight > 0.0 or self.cfg.sigreg_weight > 0.0:
             out["jepa_pred_latents_by_horizon"] = torch.stack(

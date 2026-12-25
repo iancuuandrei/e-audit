@@ -96,6 +96,7 @@ def _write_synthetic_cs2cd_fixture(
         "weapon_fire": [
             {"tick": 180, "user_steamid": sids[0], "weapon": "weapon_knife"},
             {"tick": 180, "user_steamid": sids[1], "weapon": "weapon_ak47"},
+            {"tick": 196, "user_steamid": sids[2], "weapon": "weapon_flashbang"},
         ],
         "bomb_planted": [{"tick": 220, "site": 412, "x": 100.0, "y": 100.0, "z": 0.0}],
     }
@@ -152,6 +153,9 @@ def test_label_blind_cs2cd_and_cs1k_column_live_kill_and_footstep_parity(tmp_pat
     assert ra.roster_ids == rb.roster_ids
     assert np.array_equal(ra.positions, rb.positions, equal_nan=True)
     assert np.array_equal(ra.firearm_fired, rb.firearm_fired)
+    assert np.array_equal(ra.get_utility_thrown(), rb.get_utility_thrown())
+    # Grenade throw at tick 196 populates `utility_thrown` WITHOUT polluting `firearm_fired`!
+    assert bool(np.any(ra.get_utility_thrown()[:, 2])) and not bool(np.any(ra.firearm_fired[:, 2]))
     assert np.array_equal(ra.footstep_count, rb.footstep_count)
     # Unified cadence footsteps: non-zero because players run at 180 HU/s!
     assert int(np.sum(ra.footstep_count)) > 0 and not ra.footstep_source_observed
@@ -203,6 +207,14 @@ def test_label_blind_cs2cd_and_cs1k_column_live_kill_and_footstep_parity(tmp_pat
     ev_rows = [
         {"tick": 160, "round_idx": 1, "event": "round_freeze_end"},
         {"tick": 360, "round_idx": 1, "event": "round_end", "winner": 3, "reason": "elim"},
+        {
+            "tick": 196,
+            "round_idx": 1,
+            "event": "weapon_fire",
+            "player_id": 2,
+            "weapon": "weapon_flashbang",
+            "weapon_id": 43,
+        },
     ] + [
         {
             "tick": 50,
@@ -225,6 +237,8 @@ def test_label_blind_cs2cd_and_cs1k_column_live_kill_and_footstep_parity(tmp_pat
     )[0]
     assert int(r1k.armor[0, 0]) == 85
     assert int(r1k.equipment_value[0, 0]) == 3700
+    assert bool(np.any(r1k.get_utility_thrown()[:, 2]))
+    assert not bool(np.any(r1k.firearm_fired[:, 2]))
     assert len(r1k.kill_events) == 0, "Out-of-window pre-live kills leaked into round!"
     views = build_separated_round_views(
         r1k,

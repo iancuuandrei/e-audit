@@ -14,11 +14,20 @@ overrides:
   num_tactical_plans: 4
   num_roles: 5
   num_action_bins: 12
+  num_rotation_bins: 8
+  num_clearing_threat_bins: 4
   alpha_fpr: 0.05
   default_bet_lambda: 0.5
   aim_decision_budget: 240
   readiness_decision_budget: 64
-  channel_aim_weight: 0.85
+  rotation_decision_budget: 240
+  clearing_decision_budget: 160
+  utility_decision_budget: 48
+  channel_aim_weight: 0.40
+  channel_readiness_weight: 0.10
+  channel_rotation_weight: 0.25
+  channel_clearing_weight: 0.15
+  channel_utility_weight: 0.10
   jepa_aux_weight: 0.0
   sigreg_weight: 0.0
   held_out_map: de_nuke

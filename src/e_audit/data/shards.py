@@ -88,6 +88,7 @@ class SeparatedRoundViews:
     player_vel_xyz: NDArray[np.float32]  # (T, 5, 3)
     player_weapon_class: NDArray[np.int8]  # (T, 5)
     player_reloading: NDArray[np.bool_]  # (T, 5)
+    player_utility_thrown: NDArray[np.bool_]  # (T, 5) causal grenade throws (ActionBatch ONLY!)
     player_alive: NDArray[np.bool_]  # (T, 5)
     player_valid_bits: NDArray[np.uint32]  # (T, 5)
     ticks: NDArray[np.int64]  # (T,)
@@ -152,6 +153,7 @@ def build_separated_round_views(
     p_vel = np.full((t_len, 5, 3), np.nan, dtype=np.float32)
     p_wcls = np.full((t_len, 5), -1, dtype=np.int8)
     p_rel = np.zeros((t_len, 5), dtype=np.bool_)
+    p_util = np.zeros((t_len, 5), dtype=np.bool_)
     p_alive = np.zeros((t_len, 5), dtype=np.bool_)
     p_vbits = np.zeros((t_len, 5), dtype=np.uint32)
 
@@ -176,6 +178,7 @@ def build_separated_round_views(
             player_vel_xyz=p_vel,
             player_weapon_class=p_wcls,
             player_reloading=p_rel,
+            player_utility_thrown=p_util,
             player_alive=p_alive,
             player_valid_bits=p_vbits,
             ticks=rnd.ticks,
@@ -188,6 +191,7 @@ def build_separated_round_views(
     # Raw (unlagged) ActionBatch & temporary unlagged team state
     raw_team_feat = np.zeros((t_len, 5, 12), dtype=np.float32)
     raw_obs_areas = np.full((t_len, 5), -1, dtype=np.int32)
+    rnd_util = rnd.get_utility_thrown()
     for k, s in enumerate(obs_slots):
         if s < 0:
             continue
@@ -197,6 +201,7 @@ def build_separated_round_views(
         p_vel[:, k] = rnd.velocities[:, s]
         p_wcls[:, k] = rnd.weapon_class[:, s]
         p_rel[:, k] = rnd.is_reloading[:, s]
+        p_util[:, k] = rnd_util[:, s]
         p_alive[:, k] = rnd.alive[:, s]
         p_vbits[:, k] = rnd.valid_bits[:, s]
         raw_obs_areas[:, k] = player_areas[:, s]
@@ -300,6 +305,7 @@ def build_separated_round_views(
         player_vel_xyz=p_vel,
         player_weapon_class=p_wcls,
         player_reloading=p_rel,
+        player_utility_thrown=p_util,
         player_alive=p_alive,
         player_valid_bits=p_vbits,
         ticks=rnd.ticks,
@@ -331,6 +337,7 @@ def save_shard_npz(path: str | Path, views: SeparatedRoundViews, meta: dict[str,
         player_vel_xyz=views.player_vel_xyz.astype(np.float32),
         player_weapon_class=views.player_weapon_class.astype(np.int8),
         player_reloading=views.player_reloading.astype(np.bool_),
+        player_utility_thrown=views.player_utility_thrown.astype(np.bool_),
         player_alive=views.player_alive.astype(np.bool_),
         player_valid_bits=views.player_valid_bits.astype(np.uint32),
         ticks=views.ticks.astype(np.int64),
@@ -376,6 +383,12 @@ def load_shard_tensors(path: str | Path) -> dict[str, Any]:
             meta = json.loads(raw_meta)
         except json.JSONDecodeError:
             meta = {}
+        p_rel_arr = data["player_reloading"].astype(np.bool_)
+        p_util_arr = (
+            data["player_utility_thrown"].astype(np.bool_)
+            if "player_utility_thrown" in data
+            else np.zeros_like(p_rel_arr, dtype=np.bool_)
+        )
         return {
             "team_features": torch.from_numpy(data["team_features"].astype(np.float32)),
             "public_features": torch.from_numpy(data["public_features"].astype(np.float32)),
@@ -392,7 +405,8 @@ def load_shard_tensors(path: str | Path) -> dict[str, Any]:
             "player_pitch_deg": torch.from_numpy(data["player_pitch_deg"].astype(np.float32)),
             "player_vel_xyz": torch.from_numpy(data["player_vel_xyz"].astype(np.float32)),
             "player_weapon_class": torch.from_numpy(data["player_weapon_class"].astype(np.int64)),
-            "player_reloading": torch.from_numpy(data["player_reloading"].astype(np.bool_)),
+            "player_reloading": torch.from_numpy(p_rel_arr),
+            "player_utility_thrown": torch.from_numpy(p_util_arr),
             "player_alive": torch.from_numpy(data["player_alive"].astype(np.bool_)),
             "player_valid_bits": torch.from_numpy(data["player_valid_bits"].astype(np.int64)),
             "ticks": torch.from_numpy(data["ticks"].astype(np.int64)),

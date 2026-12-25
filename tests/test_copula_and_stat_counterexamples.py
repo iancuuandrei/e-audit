@@ -38,7 +38,10 @@ from e_audit.eval.copula_evalues import (
     temporal_gcm_statistic,
 )
 from e_audit.models.action_nuisance import (
+    build_clearing_interaction_matrix,
     build_readiness_interaction_matrix,
+    build_rotation_interaction_matrices,
+    build_utility_interaction_matrix,
     build_world_aim_interaction_matrix,
 )
 from e_audit.physics.maps import build_grid_map_context
@@ -495,3 +498,238 @@ def test_prospective_decisions_weapon_validity_guard_and_zero_hold_blindspot() -
     # t=1 skipped (missing weapon at t=0); only t=3 is a genuine knife->rifle readiness transition!
     assert dec.readiness_step_indices.tolist() == [3]
     assert dec.readiness_action_bins.tolist() == [1]
+
+
+def test_macro_channels_strict_causality_null_validity_and_closet_cheat_power() -> None:
+    """Verify strict <= t-1 causality, exact E_0 == 1 null & power on pure macro closet cheats!"""
+    # 1. Exact Sinkhorn null calibration (E_0 == 1.000000) across rotation, clearing & utility
+    g_rot_t, g_rot_a = build_rotation_interaction_matrices(8)
+    g_clr = build_clearing_interaction_matrix()
+    g_utl = build_utility_interaction_matrix(12)
+
+    rng_n = np.random.default_rng(77)
+    for g_mat in (g_rot_t, g_rot_a, g_clr, g_utl):
+        j_dim, l_dim = g_mat.shape
+        p_vec = rng_n.dirichlet(np.ones(j_dim))
+        q_vec = rng_n.dirichlet(np.ones(l_dim))
+        h_mat, err = sinkhorn_double_normalize(g_mat, p_vec, q_vec, max_iters=80, tol=1e-10)
+        assert float(err[0]) < 1e-8
+        exact_mean = float(p_vec @ h_mat @ q_vec)
+        assert abs(exact_mean - 1.0) < 1e-9, f"Null violated for {g_mat.shape}: {exact_mean}"
+
+    # 2. Strict <= t-1 causality for ALL 5 channels at cut step `t_cut = 5`:
+    #    Perturbing `yaw[5]`, `vel[5]`, `weapon[5]`, `utility_thrown[5]` MUST NOT alter eligibility
+    #    or hidden enemy targets at `<= 5`!
+    steps = 12
+    p_xyz = np.zeros((steps, 3), dtype=np.float32)
+    p_vel = np.tile(np.array([150.0, 0.0, 0.0], dtype=np.float32), (steps, 1))
+    p_yaw = np.zeros(steps, dtype=np.float32)
+    p_al = np.ones(steps, dtype=np.bool_)
+    p_wc = np.full(steps, 1, dtype=np.int8)
+    p_wc[4] = 4  # grenade in hand at t=4 -> utility eligible at t=5
+    p_rel = np.zeros(steps, dtype=np.bool_)
+    p_utl = np.zeros(steps, dtype=np.bool_)
+    p_utl[5] = True
+    e_xyz = np.full((steps, 5, 3), np.nan, dtype=np.float32)
+    e_xyz[:, 0, :] = [500.0, 100.0, 0.0]
+    e_xyz[:, 1, :] = [450.0, -50.0, 0.0]
+    e_al = np.zeros((steps, 5), dtype=np.bool_)
+    e_al[:, :2] = True
+    occ = np.ones((steps, 5), dtype=np.bool_)
+
+    d_base = extract_prospective_decisions(
+        p_xyz, p_yaw, p_al, p_wc, p_rel, e_xyz, e_al, occ,
+        player_vel_xyz=p_vel, player_utility_thrown=p_utl,
+    )
+    p_yaw2 = p_yaw.copy()
+    p_yaw2[5] = 135.0
+    p_vel2 = p_vel.copy()
+    p_vel2[5] = [-200.0, 180.0, 0.0]
+    p_wc2 = p_wc.copy()
+    p_wc2[5] = 3
+    p_utl2 = p_utl.copy()
+    p_utl2[5] = False
+    d_pert = extract_prospective_decisions(
+        p_xyz, p_yaw2, p_al, p_wc2, p_rel, e_xyz, e_al, occ,
+        player_vel_xyz=p_vel2, player_utility_thrown=p_utl2,
+    )
+    for attr_s, attr_e in (
+        ("aim_step_indices", "aim_enemy_bins"),
+        ("readiness_step_indices", "readiness_enemy_bins"),
+        ("rotation_step_indices", "rotation_enemy_bins"),
+        ("clearing_step_indices", "clearing_enemy_bins"),
+        ("utility_step_indices", "utility_enemy_bins"),
+    ):
+        s1, e1 = getattr(d_base, attr_s), getattr(d_base, attr_e)
+        s2, e2 = getattr(d_pert, attr_s), getattr(d_pert, attr_e)
+        m1 = s1 <= 5
+        m2 = s2 <= 5
+        assert np.array_equal(s1[m1], s2[m2]), f"Eligibility leaked at t=5 for {attr_s}!"
+        assert np.array_equal(e1[m1], e2[m2]), f"Hidden target leaked at t=5 for {attr_e}!"
+
+    # 3. Pure Macro Closet Cheaters (100% CLEAN/RANDOM AIM — zero wallhack crosshair tracking!):
+    cfg = MODEL_PRESETS["tiny"]
+    arena = build_synthetic_smoke_arena()
+    thr = math.log(20.0)
+    n_rounds = 18
+
+    # 3a. Pure 2D Radar Rotation Cheaters (aim is 100% CLEAN/random — tests BOTH rotate-toward
+    #     on CT AND stack-dodging rotate-away on T via separate wealth processes in the portfolio!)
+    clean_port_es: list[list[float]] = [[] for _ in range(6)]
+    radar_toward_es: list[list[float]] = [[] for _ in range(6)]
+    radar_avoid_es: list[list[float]] = [[] for _ in range(6)]
+    for r in range(n_rounds):
+        rc = simulate_synthetic_smoke_round(arena, steps=140, esp_tracking=False, seed=4000 + r)
+        sc, _ = audit_round_path_a(
+            rc, arena, cfg, observer_team=3, run_ffbs_ecrt_comparator=False, seed=20 + r
+        )
+        for i_c, val_c in enumerate(
+            (
+                sc[0].copula_aim_evalue,
+                sc[0].copula_readiness_evalue,
+                sc[0].copula_rotation_toward_evalue,
+                sc[0].copula_rotation_avoid_evalue,
+                sc[0].copula_clearing_evalue,
+                sc[0].copula_utility_evalue,
+            )
+        ):
+            clean_port_es[i_c].append(val_c)
+
+        for mode_offset, bucket in ((0.0, radar_toward_es), (math.pi, radar_avoid_es)):
+            rr = simulate_synthetic_smoke_round(
+                arena, steps=140, esp_tracking=False, seed=5000 + int(mode_offset * 100) + r
+            )
+            rng_r = np.random.default_rng(6000 + int(mode_offset * 100) + r)
+            for t in range(1, rr.num_steps):
+                # Aim stays completely CLEAN/random; ONLY velocity rotates toward/away from mass!
+                c_xy = np.mean(rr.positions[t, 5:, :2], axis=0) - rr.positions[t - 1, 0, :2]
+                ang = (
+                    math.atan2(float(c_xy[1]), float(c_xy[0]))
+                    + mode_offset
+                    + float(rng_r.normal(0.0, 0.08))
+                )
+                rr.velocities[t, 0] = [180.0 * math.cos(ang), 180.0 * math.sin(ang), 0.0]
+            sr, _ = audit_round_path_a(
+                rr, arena, cfg, observer_team=3, run_ffbs_ecrt_comparator=False, seed=20 + r
+            )
+            for i_c, val_r in enumerate(
+                (
+                    sr[0].copula_aim_evalue,
+                    sr[0].copula_readiness_evalue,
+                    sr[0].copula_rotation_toward_evalue,
+                    sr[0].copula_rotation_avoid_evalue,
+                    sr[0].copula_clearing_evalue,
+                    sr[0].copula_utility_evalue,
+                )
+            ):
+                bucket[i_c].append(val_r)
+
+    w_aim, w_rdy, w_rot, w_clr, w_utl = cfg.channel_weights_tuple
+    w6 = np.array([w_aim, w_rdy, 0.65 * w_rot, 0.35 * w_rot, w_clr, w_utl], dtype=np.float64)
+    ch6 = ("aim", "readiness", "rotation_toward", "rotation_avoid", "clearing", "utility")
+    c_p = contemporaneous_portfolio_eprocess(
+        np.asarray(clean_port_es, dtype=np.float64), channel_weights=w6, channel_names=ch6
+    )
+    rt_p = contemporaneous_portfolio_eprocess(
+        np.asarray(radar_toward_es, dtype=np.float64), channel_weights=w6, channel_names=ch6
+    )
+    ra_p = contemporaneous_portfolio_eprocess(
+        np.asarray(radar_avoid_es, dtype=np.float64), channel_weights=w6, channel_names=ch6
+    )
+    assert float(c_p["portfolio_max_log_wealth"]) < thr
+    assert float(rt_p["portfolio_max_log_wealth"]) >= thr, (
+        f"Pure 2D radar toward cheater missed: port_lw={rt_p['portfolio_max_log_wealth']:.3f}, "
+        f"rot_t_lw={rt_p['per_channel_max_log_wealth']['rotation_toward']:.3f}"
+    )
+    assert float(ra_p["portfolio_max_log_wealth"]) >= thr, (
+        f"Pure 2D radar dodge cheater missed: port_lw={ra_p['portfolio_max_log_wealth']:.3f}, "
+        f"rot_a_lw={ra_p['per_channel_max_log_wealth']['rotation_avoid']:.3f}"
+    )
+    assert float(np.mean(radar_toward_es[2])) > 1.45
+    assert float(np.mean(radar_avoid_es[3])) > 1.45
+
+    # 3b. Pure Corner-Skipping Closet Cheater (careless knife when empty > 1650 HU, off-axis clear
+    #     ONLY when hidden enemy <= 650 HU in front — zero aim lock!)
+    clr_clean_e: list[float] = []
+    clr_cheat_e: list[float] = []
+    rng_cl = np.random.default_rng(8080)
+    for _r in range(18):
+        st = 140
+        px = np.zeros((st, 3), dtype=np.float32)
+        pv = np.tile(np.array([150.0, 0.0, 0.0], dtype=np.float32), (st, 1))  # moving +X
+        pa = np.ones(st, dtype=np.bool_)
+        pr = np.zeros(st, dtype=np.bool_)
+        ex = np.full((st, 5, 3), np.nan, dtype=np.float32)
+        ea = np.zeros((st, 5), dtype=np.bool_)
+        ea[:, 0] = True
+        oc = np.ones((st, 5), dtype=np.bool_)
+        # Alternate between ambush (x=450 <= 650) and empty zone (x=2200 > 1650)
+        is_ambush = rng_cl.random(st) < 0.5
+        for t in range(st):
+            ex[t, 0] = [450.0, 0.0, 0.0] if is_ambush[t] else [2200.0, 0.0, 0.0]
+        # Clean player clears independently of hidden occupancy
+        wc_c = np.where(rng_cl.random(st) < 0.35, 3, 1).astype(np.int8)
+        yw_c = np.where(rng_cl.random(st) < 0.5, 45.0, 0.0).astype(np.float32)
+        # Closet cheater runs careless knife when empty, active off-axis clear when ambush!
+        wc_x = np.where(is_ambush, 1, 3).astype(np.int8)
+        yw_x = np.where(is_ambush, 45.0, 0.0).astype(np.float32)
+        for wc_arr, yw_arr, bucket in ((wc_c, yw_c, clr_clean_e), (wc_x, yw_x, clr_cheat_e)):
+            dec_cl = extract_prospective_decisions(
+                px, yw_arr, pa, wc_arr, pr, ex, ea, oc, player_vel_xyz=pv
+            )
+            n_cl = int(dec_cl.clearing_step_indices.shape[0])
+            p_cl = np.full((n_cl, 3), 1.0 / 3.0, dtype=np.float64)
+            q_cl = np.array([0.5, 0.0, 0.0, 0.5], dtype=np.float64)
+            q_cl_b = np.broadcast_to(q_cl, (n_cl, 4))
+            ec, _ = copula_decision_evalue(
+                dec_cl.clearing_action_bins, dec_cl.clearing_enemy_bins, g_clr, p_cl, q_cl_b
+            )
+            bucket.append(fixed_budget_round_evalue(ec, budget=cfg.clearing_decision_budget))
+    assert 0.90 <= float(np.mean(clr_clean_e)) <= 1.10
+    assert float(np.mean(clr_cheat_e)) > 1.32, f"Corner-skipping cheat weak: {np.mean(clr_cheat_e)}"
+    clr_port = contemporaneous_portfolio_eprocess(
+        np.asarray([clr_cheat_e], dtype=np.float64), channel_names=("clearing",)
+    )
+    assert float(clr_port["portfolio_max_log_wealth"]) >= thr
+
+    # 3c. Pure Pre-Nading Utility Wallhacker (throws grenade toward hidden enemy sector!)
+    utl_clean_e: list[float] = []
+    utl_cheat_e: list[float] = []
+    rng_u = np.random.default_rng(9090)
+    for _r in range(12):
+        st = 80
+        px = np.zeros((st, 3), dtype=np.float32)
+        pa = np.ones(st, dtype=np.bool_)
+        pr = np.zeros(st, dtype=np.bool_)
+        wc_u = np.full(st, 4, dtype=np.int8)  # holding grenade
+        ut_u = np.zeros(st, dtype=np.bool_)
+        ut_u[2::3] = True
+        ex = np.full((st, 5, 3), np.nan, dtype=np.float32)
+        ea = np.zeros((st, 5), dtype=np.bool_)
+        ea[:, 0] = True
+        oc = np.ones((st, 5), dtype=np.bool_)
+        e_angs = rng_u.uniform(-180.0, 180.0, size=st)
+        for t in range(st):
+            rad = math.radians(float(e_angs[t]))
+            ex[t, 0] = [600.0 * math.cos(rad), 600.0 * math.sin(rad), 0.0]
+        yw_uc = rng_u.uniform(-180.0, 180.0, size=st).astype(np.float32)
+        yw_ux = e_angs.astype(np.float32)
+        for yw_arr, bucket in ((yw_uc, utl_clean_e), (yw_ux, utl_cheat_e)):
+            dec_u = extract_prospective_decisions(
+                px, yw_arr, pa, wc_u, pr, ex, ea, oc, player_utility_thrown=ut_u
+            )
+            n_u = int(dec_u.utility_step_indices.shape[0])
+            p_u = np.full((n_u, 13), 1.0 / 13.0, dtype=np.float64)
+            q_u = np.full((n_u, 12), 1.0 / 12.0, dtype=np.float64)
+            eu, _ = copula_decision_evalue(
+                dec_u.utility_action_bins, dec_u.utility_enemy_bins, g_utl, p_u, q_u
+            )
+            bucket.append(fixed_budget_round_evalue(eu, budget=cfg.utility_decision_budget))
+    assert 0.90 <= float(np.mean(utl_clean_e)) <= 1.10
+    assert float(np.mean(utl_cheat_e)) > 1.45, (
+        f"Pre-nading utility cheat weak: {np.mean(utl_cheat_e)}"
+    )
+    utl_port = contemporaneous_portfolio_eprocess(
+        np.asarray([utl_cheat_e], dtype=np.float64), channel_names=("utility",)
+    )
+    assert float(utl_port["portfolio_max_log_wealth"]) >= thr

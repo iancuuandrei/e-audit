@@ -30,7 +30,7 @@ import torch
 from numpy.typing import NDArray
 from scipy.stats import beta as scipy_beta
 
-from e_audit.data.schema import VALID_POS, VALID_VIEW, VALID_WEAPON
+from e_audit.data.schema import VALID_POS, VALID_VEL, VALID_VIEW, VALID_WEAPON, WEAPON_CLASS_GRENADE
 from e_audit.native.accel import sinkhorn_double_norm_batch, sparse_toggle_trajectory_batch
 
 _MAX_ROUND_E: float = 1e150
@@ -553,18 +553,27 @@ def split_conformal_pvalues(
 
 @dataclass(frozen=True)
 class ProspectiveDecisionBatch:
-    """Strictly F_{t-}-eligible prospective decisions (ZERO current-action selection bias!).
+    """Strictly F_{t-}-eligible 5-channel prospective decisions (ZERO current-action bias!).
 
     - Channel 0 (`aim_*`, J x J contiguous 30-deg world-compass sectors):
         Eligibility at step `t >= 1` depends STRICTLY on cutoff `t - 1`:
         `player_alive[t - 1] & valid_pos[t - 1] & exists_occluded_enemy[t - 1]`.
-        Action `A_t` is world-compass sector of `yaw[t]` (fallback 0 if dead/invalid at `t`);
-        Hidden enemy target `X_t` is world-compass bearing from `p_xyz[t - 1]` to the nearest
-        enemy in `cand_e(t - 1)` (ranked strictly by `t - 1` distance, evaluated at `e_xyz[t]`
-        or `e_xyz[t - 1]` if enemy died!). Detects sustained 0-1 deg locked ESP AND snap glances!
+        Detects BOTH sustained locked-on wallhack tracking (0-1 deg noise!) AND snap glances.
     - Channel 1 (`readiness_*`, 2 x L_dist):
         Eligibility depends STRICTLY on cutoff `t - 1`:
         `player_alive[t - 1] & valid_weapon[t - 1] & prev_vulnerable[t - 1] & exists_occ[t - 1]`.
+    - Channel 2 (`rotation_*`, (1 + R) x R macro movement vs hidden enemy mass centroid):
+        Eligibility depends STRICTLY on cutoff `t - 1`:
+        `player_alive[t - 1] & valid_pos[t - 1] & valid_vel[t - 1] & exists_occ[t - 1]`.
+        Catches 2D radar / macro closet cheaters who rotate early toward hidden executes (CT)
+        or systematically dodge hidden CT stacks (T) without putting crosshair through walls!
+    - Channel 3 (`clearing_*`, 3 x 4 corner-clearing posture vs hidden zone occupancy):
+        Eligibility depends STRICTLY on moving at cutoff `t - 1` (`speed_xy[t - 1] >= 50 HU/s`).
+        Catches closet cheaters who run carelessly with knife/utility when a zone is empty and
+        switch to off-axis corner-clearing ONLY when a hidden enemy lurks nearby!
+    - Channel 4 (`utility_*`, (1 + J) x J grenade throw direction vs hidden enemy sector):
+        Eligibility depends STRICTLY on holding a grenade at cutoff `t - 1`
+        (`weapon_class[t - 1] == WEAPON_CLASS_GRENADE`). Catches wallhack pre-nades/flashes!
     """
 
     aim_step_indices: NDArray[np.int32]
@@ -578,6 +587,21 @@ class ProspectiveDecisionBatch:
     readiness_enemy_bins: NDArray[np.int64]
     num_readiness_dist_bins: int
 
+    rotation_step_indices: NDArray[np.int32]
+    rotation_action_bins: NDArray[np.int64]
+    rotation_enemy_bins: NDArray[np.int64]
+    num_rotation_bins: int
+
+    clearing_step_indices: NDArray[np.int32]
+    clearing_action_bins: NDArray[np.int64]
+    clearing_enemy_bins: NDArray[np.int64]
+    num_clearing_threat_bins: int
+
+    utility_step_indices: NDArray[np.int32]
+    utility_action_bins: NDArray[np.int64]
+    utility_enemy_bins: NDArray[np.int64]
+    num_utility_sector_bins: int
+
 
 def angle_to_compass_sector(angle_deg: float, num_sectors: int) -> int:
     """Map world-frame angle in degrees cleanly into contiguous sector `0..num_sectors-1`."""
@@ -585,6 +609,10 @@ def angle_to_compass_sector(angle_deg: float, num_sectors: int) -> int:
     # Shift by +width/2 so sector 0 is centered cleanly at 0 deg ([-15, +15) for 12 sectors)
     norm = (angle_deg + 0.5 * width) % 360.0
     return int(norm // width) % num_sectors
+
+
+def _shortest_angle_diff_deg(a_deg: float, b_deg: float) -> float:
+    return abs(((a_deg - b_deg + 180.0) % 360.0) - 180.0)
 
 
 def extract_prospective_decisions(
@@ -598,17 +626,19 @@ def extract_prospective_decisions(
     occluded_mask: NDArray[np.bool_],
     *,
     player_valid_bits: NDArray[np.uint32] | None = None,
+    player_vel_xyz: NDArray[np.float32] | None = None,
+    player_utility_thrown: NDArray[np.bool_] | None = None,
     num_action_bins: int = 12,
     num_dist_bins: int = 6,
+    num_rotation_bins: int = 8,
+    num_clearing_threat_bins: int = 4,
 ) -> ProspectiveDecisionBatch:
-    """Extract strictly F_{t-}-eligible prospective decisions with ZERO current-action bias!
-
-    Fixes BOTH GPT-6.3 P0.1 (current `occ[t]`/`yaw[t]` selection bias) AND Opus 5.6 P0.5
-    (HOLD bin blinding detector to locked-on ESP).
-    """
+    """Extract strictly F_{t-}-eligible 5-channel decisions with ZERO current-action bias!"""
     steps = int(player_xyz.shape[0])
     j_bins = max(4, int(num_action_bins))
     d_bins = max(2, int(num_dist_bins))
+    r_bins = max(4, int(num_rotation_bins))
+    c_bins = max(4, int(num_clearing_threat_bins))
     if steps < 2:
         return ProspectiveDecisionBatch(
             aim_step_indices=np.empty(0, dtype=np.int32),
@@ -620,10 +650,32 @@ def extract_prospective_decisions(
             readiness_action_bins=np.empty(0, dtype=np.int64),
             readiness_enemy_bins=np.empty(0, dtype=np.int64),
             num_readiness_dist_bins=d_bins,
+            rotation_step_indices=np.empty(0, dtype=np.int32),
+            rotation_action_bins=np.empty(0, dtype=np.int64),
+            rotation_enemy_bins=np.empty(0, dtype=np.int64),
+            num_rotation_bins=r_bins,
+            clearing_step_indices=np.empty(0, dtype=np.int32),
+            clearing_action_bins=np.empty(0, dtype=np.int64),
+            clearing_enemy_bins=np.empty(0, dtype=np.int64),
+            num_clearing_threat_bins=c_bins,
+            utility_step_indices=np.empty(0, dtype=np.int32),
+            utility_action_bins=np.empty(0, dtype=np.int64),
+            utility_enemy_bins=np.empty(0, dtype=np.int64),
+            num_utility_sector_bins=j_bins,
         )
 
     p_xyz = np.asarray(player_xyz, dtype=np.float64)
     p_yaw = np.asarray(player_yaw_deg, dtype=np.float64)
+    p_vel = (
+        np.asarray(player_vel_xyz, dtype=np.float64)
+        if player_vel_xyz is not None
+        else None
+    )
+    p_util = (
+        np.asarray(player_utility_thrown, dtype=np.bool_)
+        if player_utility_thrown is not None
+        else None
+    )
     e_xyz = np.asarray(enemy_xyz, dtype=np.float64)
     if e_xyz.ndim == 2:
         e_xyz = e_xyz[:, None, :]
@@ -635,7 +687,7 @@ def extract_prospective_decisions(
     vbits = (
         np.asarray(player_valid_bits, dtype=np.uint32)
         if player_valid_bits is not None
-        else np.full(steps, VALID_POS | VALID_VIEW | VALID_WEAPON, dtype=np.uint32)
+        else np.full(steps, VALID_POS | VALID_VEL | VALID_VIEW | VALID_WEAPON, dtype=np.uint32)
     )
 
     aim_steps: list[int] = []
@@ -644,6 +696,15 @@ def extract_prospective_decisions(
     rdy_steps: list[int] = []
     rdy_acts: list[int] = []
     rdy_ens: list[int] = []
+    rot_steps: list[int] = []
+    rot_acts: list[int] = []
+    rot_ens: list[int] = []
+    clr_steps: list[int] = []
+    clr_acts: list[int] = []
+    clr_ens: list[int] = []
+    utl_steps: list[int] = []
+    utl_acts: list[int] = []
+    utl_ens: list[int] = []
 
     for t in range(1, steps):
         prev = t - 1
@@ -706,6 +767,105 @@ def extract_prospective_decisions(
             rdy_acts.append(1 if cur_ready else 0)
             rdy_ens.append(dist_bin)
 
+        # Evaluate ALL occluded enemies in `cand_e(t - 1)` at `t` (fallback `t - 1` if dead)
+        if p_vel is not None:
+            prev_vel_ok = (int(vbits[prev]) & VALID_VEL) != 0 and bool(
+                np.all(np.isfinite(p_vel[prev, :2]))
+            )
+            if prev_vel_ok:
+                # Channel 2: Macro movement/rotation vs hidden enemy mass centroid
+                cand_pts = np.empty((cand_indices.shape[0], 3), dtype=np.float64)
+                for ci, j_idx in enumerate(cand_indices.tolist()):
+                    if bool(e_al[t, j_idx]) and bool(np.all(np.isfinite(e_xyz[t, j_idx]))):
+                        cand_pts[ci] = e_xyz[t, j_idx]
+                    else:
+                        cand_pts[ci] = e_xyz[prev, j_idx]
+                centroid_xy = np.mean(cand_pts[:, :2], axis=0)
+                cdx = float(centroid_xy[0] - p_xyz[prev, 0])
+                cdy = float(centroid_xy[1] - p_xyz[prev, 1])
+                macro_sec = (
+                    angle_to_compass_sector(math.degrees(math.atan2(cdy, cdx)), r_bins)
+                    if math.hypot(cdx, cdy) > 1e-6
+                    else 0
+                )
+
+                cur_vel_ok = (
+                    bool(player_alive[t])
+                    and ((int(vbits[t]) & VALID_VEL) != 0)
+                    and bool(np.all(np.isfinite(p_vel[t, :2])))
+                )
+                if cur_vel_ok:
+                    vx_t, vy_t = float(p_vel[t, 0]), float(p_vel[t, 1])
+                    if math.hypot(vx_t, vy_t) >= 35.0:
+                        act_rot = 1 + angle_to_compass_sector(
+                            math.degrees(math.atan2(vy_t, vx_t)), r_bins
+                        )
+                    else:
+                        act_rot = 0
+                else:
+                    act_rot = 0
+                rot_steps.append(t)
+                rot_acts.append(act_rot)
+                rot_ens.append(macro_sec)
+
+                # Channel 3: Corner-clearing / careless posture while moving into a zone!
+                vx_p, vy_p = float(p_vel[prev, 0]), float(p_vel[prev, 1])
+                speed_prev = math.hypot(vx_p, vy_p)
+                if prev_w_ok and speed_prev >= 50.0:
+                    vel_heading_prev = math.degrees(math.atan2(vy_p, vx_p))
+                    cur_w_ok = (
+                        (int(vbits[t]) & VALID_WEAPON) != 0 and int(player_weapon_class[t]) >= 0
+                    )
+                    cur_ready = (
+                        bool(player_alive[t])
+                        and cur_w_ok
+                        and (0 <= int(player_weapon_class[t]) <= 2)
+                        and (not bool(player_reloading[t]))
+                    )
+                    if not cur_ready:
+                        act_clr = 0  # Careless / unarmed / reloading while moving
+                    elif yaw_valid_t:
+                        off_axis = _shortest_angle_diff_deg(float(p_yaw[t]), vel_heading_prev)
+                        act_clr = 2 if off_axis >= 25.0 else 1
+                    else:
+                        act_clr = 1
+
+                    # Hidden proximity/ambush threat relative to `(p_xyz[t-1], vel_heading[t-1])`
+                    d_vec = cand_pts - p_xyz[prev, None, :]
+                    d_3d = np.linalg.norm(d_vec, axis=-1)
+                    has_ambush = False
+                    for ci in range(cand_pts.shape[0]):
+                        if float(d_3d[ci]) <= 650.0:
+                            b_deg = math.degrees(
+                                math.atan2(float(d_vec[ci, 1]), float(d_vec[ci, 0]))
+                            )
+                            if _shortest_angle_diff_deg(b_deg, vel_heading_prev) <= 90.0:
+                                has_ambush = True
+                                break
+                    min_d3d = float(np.min(d_3d))
+                    if has_ambush:
+                        clr_thr = 0
+                    elif min_d3d <= 950.0:
+                        clr_thr = 1
+                    elif min_d3d <= 1650.0:
+                        clr_thr = 2
+                    else:
+                        clr_thr = 3
+                    clr_steps.append(t)
+                    clr_acts.append(act_clr)
+                    clr_ens.append(clr_thr)
+
+        # Channel 4: Utility commitment (grenade throw direction vs hidden enemy sector)
+        if prev_w_ok and int(player_weapon_class[prev]) == WEAPON_CLASS_GRENADE:
+            threw_t = bool(p_util[t]) if p_util is not None else False
+            if bool(player_alive[t]) and threw_t and yaw_valid_t:
+                act_utl = 1 + angle_to_compass_sector(float(p_yaw[t]), j_bins)
+            else:
+                act_utl = 0
+            utl_steps.append(t)
+            utl_acts.append(act_utl)
+            utl_ens.append(enemy_sec)
+
     return ProspectiveDecisionBatch(
         aim_step_indices=np.asarray(aim_steps, dtype=np.int32),
         aim_action_bins=np.asarray(aim_acts, dtype=np.int64),
@@ -716,4 +876,16 @@ def extract_prospective_decisions(
         readiness_action_bins=np.asarray(rdy_acts, dtype=np.int64),
         readiness_enemy_bins=np.asarray(rdy_ens, dtype=np.int64),
         num_readiness_dist_bins=d_bins,
+        rotation_step_indices=np.asarray(rot_steps, dtype=np.int32),
+        rotation_action_bins=np.asarray(rot_acts, dtype=np.int64),
+        rotation_enemy_bins=np.asarray(rot_ens, dtype=np.int64),
+        num_rotation_bins=r_bins,
+        clearing_step_indices=np.asarray(clr_steps, dtype=np.int32),
+        clearing_action_bins=np.asarray(clr_acts, dtype=np.int64),
+        clearing_enemy_bins=np.asarray(clr_ens, dtype=np.int64),
+        num_clearing_threat_bins=c_bins,
+        utility_step_indices=np.asarray(utl_steps, dtype=np.int32),
+        utility_action_bins=np.asarray(utl_acts, dtype=np.int64),
+        utility_enemy_bins=np.asarray(utl_ens, dtype=np.int64),
+        num_utility_sector_bins=j_bins,
     )

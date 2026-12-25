@@ -50,7 +50,7 @@ Because round duration and the number of eligible decisions $D_r$ can depend on 
 
 $$E_r^{(B)} = \frac{1}{B} \sum_{j=1}^{\min(D_r, B)} E_{r,j} + \frac{\max(0, B - D_r)}{B} \cdot 1.$$
 
-Under predictable inclusion (when $\{j \le D_r\}$ is $\mathcal{F}_{\tau_j-}$-measurable and no within-interval outcome censoring alters recorded $A_t$ or interval survival), linearity of expectation gives $\mathbb{E}_{H_0}[E_r^{(B)}] = 1$ under arbitrary within-round autocorrelation. Channel 0 (Aim) and Channel 1 (Readiness) combine via a fixed ex-ante weight (`0.85 / 0.15`). Because real CS2 rounds still involve death censoring, mid-interval visibility arrivals, and unrecorded teammate comms, raw scores are ALWAYS paired with **within-domain, series-clustered split-conformal calibration**.
+Under predictable inclusion (when $\{j \le D_r\}$ is $\mathcal{F}_{\tau_j-}$-measurable and no within-interval outcome censoring alters recorded $A_t$ or interval survival), linearity of expectation gives $\mathbb{E}_{H_0}[E_r^{(B)}] = 1$ under arbitrary within-round autocorrelation. All 5 orthogonal decision channels — **Aim** (`12×12`, $B=240$), **Readiness** (`2×6`, $B=64$), **Macro Rotation** (`9×8`, $B=240$, $0.65 E_{\text{toward}} + 0.35 E_{\text{avoid}}$ vs all-occluded-enemy centroid), **Corner-Clearing** (`3×4`, $B=160$, moving posture vs hidden ambush/occupancy), and **Utility Commitment** (`13×12`, $B=48$, grenade throw direction vs hidden enemy sector) — combine via fixed ex-ante weights (`0.40 / 0.10 / 0.25 / 0.15 / 0.10`). Because real CS2 rounds still involve death censoring, mid-interval visibility arrivals, and unrecorded teammate comms, raw scores are ALWAYS paired with **within-domain, series-clustered split-conformal calibration**.
 
 ---
 

@@ -35,6 +35,7 @@ from e_audit.data.schema import (
     VALID_VEL,
     VALID_VIEW,
     VALID_WEAPON,
+    WEAPON_CLASS_GRENADE,
     CanonicalRound,
     HEInterval,
     KillEvent,
@@ -494,29 +495,38 @@ def load_cs2cd_match_json_and_parquet(
         return []
     sid_to_idx = {s: i for i, s in enumerate(steamids)}
 
-    # Firearm-only weapon_fire events (excludes knife attacks, grenade throws, C4!)
+    # Firearm-only weapon_fire events AND causal grenade-throw weapon_fire events!
     fire_ticks_l: list[int] = []
     fire_slots_l: list[int] = []
+    util_ticks_l: list[int] = []
+    util_slots_l: list[int] = []
     fire_silenced_set: set[tuple[int, int]] = set()
     for ev in _json_list(meta, "weapon_fire"):
         if not isinstance(ev, dict):
             continue
         w_name = ev.get("weapon")
-        if not is_firearm_weapon_name(w_name):
-            continue
         sid = _norm_sid(ev.get("user_steamid", ""))
         tk = _safe_int(ev.get("tick"), -1)
-        if sid in sid_to_idx and tk >= 0:
-            p_slot = sid_to_idx[sid]
+        if sid not in sid_to_idx or tk < 0:
+            continue
+        p_slot = sid_to_idx[sid]
+        if is_firearm_weapon_name(w_name):
             fire_ticks_l.append(tk)
             fire_slots_l.append(p_slot)
             if _parse_bool_opt(ev.get("silenced")) is True:
                 fire_silenced_set.add((tk, p_slot))
+        else:
+            w_cls_ev, _ = classify_weapon_name(w_name)
+            if w_cls_ev == WEAPON_CLASS_GRENADE:
+                util_ticks_l.append(tk)
+                util_slots_l.append(p_slot)
 
     # Schema-level flag (independent of future events in the match!)
     has_weapon_fire_schema = isinstance(meta.get("weapon_fire"), list)
     fire_ticks_arr = np.asarray(fire_ticks_l, dtype=np.int64)
     fire_slots_arr = np.asarray(fire_slots_l, dtype=np.int64)
+    util_ticks_arr = np.asarray(util_ticks_l, dtype=np.int64)
+    util_slots_arr = np.asarray(util_slots_l, dtype=np.int64)
 
     # Explicit player_blind onset events
     blind_onsets: dict[int, list[int]] = {}
@@ -793,11 +803,14 @@ def load_cs2cd_match_json_and_parquet(
 
         # Causal event binning strictly over (t_{k-1}, t_k] (zero lookahead!)
         fire_counts = bin_events_causally(fire_ticks_arr, fire_slots_arr, sample_ticks, 10)
+        util_counts = bin_events_causally(util_ticks_arr, util_slots_arr, sample_ticks, 10)
         if has_weapon_fire_schema:
             firearm_fired = fire_counts > 0
+            utility_thrown = util_counts > 0
         else:
             # Conservative fallback only when weapon_fire schema is completely absent
             firearm_fired = button_fire & alive & (w_class >= 0) & (w_class <= 2)
+            utility_thrown = button_fire & alive & (w_class == WEAPON_CLASS_GRENADE)
 
         # Unified strictly causal cadence footsteps matching CounterStrike-1K/10K scale!
         # (Eliminates the 7-9x CS2CD JSON footstep sparsity mismatch AND future event lookahead!)
@@ -864,6 +877,7 @@ def load_cs2cd_match_json_and_parquet(
                 smoke_intervals=r_smokes,
                 he_intervals=r_he,
                 kill_events=r_kills,
+                utility_thrown=utility_thrown,
                 roster_ids=tuple(steamids),
                 dataset_revision=dataset_revision,
             )
@@ -941,6 +955,8 @@ def load_counterstrike1k_match_parquets(
     end_by_round: dict[int, list[int]] = {}
     fire_ticks_by_round: dict[int, list[int]] = {}
     fire_slots_by_round: dict[int, list[int]] = {}
+    util_ticks_by_round: dict[int, list[int]] = {}
+    util_slots_by_round: dict[int, list[int]] = {}
     blind_onsets_by_round: dict[int, dict[int, list[int]]] = {}
     kills_by_round: dict[int, list[KillEvent]] = {}
     bomb_plants_by_round: dict[int, list[tuple[int, int, tuple[float, float, float]]]] = {}
@@ -982,15 +998,22 @@ def load_counterstrike1k_match_parquets(
             elif ename == "weapon_fire":
                 w_name = getattr(r, "weapon", None)
                 w_id = _safe_int(getattr(r, "weapon_id", getattr(r, "item_def_idx", -1)), -1)
+                pid = _norm_sid(getattr(r, "player_id", getattr(r, "attacker_id", "")))
+                if pid not in pid_to_slot:
+                    continue
                 is_firearm = (
                     is_firearm_weapon_id(w_id) if w_id > 0 else is_firearm_weapon_name(w_name)
                 )
-                if not is_firearm:
-                    continue
-                pid = _norm_sid(getattr(r, "player_id", getattr(r, "attacker_id", "")))
-                if pid in pid_to_slot:
+                if is_firearm:
                     fire_ticks_by_round.setdefault(rid, []).append(tk)
                     fire_slots_by_round.setdefault(rid, []).append(pid_to_slot[pid])
+                else:
+                    w_cls_ev = (
+                        classify_weapon_id(w_id) if w_id > 0 else classify_weapon_name(w_name)[0]
+                    )
+                    if w_cls_ev == WEAPON_CLASS_GRENADE:
+                        util_ticks_by_round.setdefault(rid, []).append(tk)
+                        util_slots_by_round.setdefault(rid, []).append(pid_to_slot[pid])
             elif ename == "player_blind":
                 pid = _norm_sid(getattr(r, "player_id", ""))
                 if pid in pid_to_slot:
@@ -1204,10 +1227,13 @@ def load_counterstrike1k_match_parquets(
             vb |= np.where(mfl, VALID_FLASH, 0).astype(np.uint32)
             valid_bits[t_idx, p_idx] = vb
 
-        # Causal firearm weapon_fire binning over (t_{k-1}, t_k]
+        # Causal firearm & grenade weapon_fire binning over (t_{k-1}, t_k]
         rf_t = np.asarray(fire_ticks_by_round.get(r_idx, []), dtype=np.int64)
         rf_p = np.asarray(fire_slots_by_round.get(r_idx, []), dtype=np.int64)
         firearm_fired = bin_events_causally(rf_t, rf_p, sample_ticks, 10) > 0
+        ru_t = np.asarray(util_ticks_by_round.get(r_idx, []), dtype=np.int64)
+        ru_p = np.asarray(util_slots_by_round.get(r_idx, []), dtype=np.int64)
+        utility_thrown = bin_events_causally(ru_t, ru_p, sample_ticks, 10) > 0
 
         # Distance-integrated CS2 footstep cadence (~3 steps/s @ 250 HU/s, matching CS2CD scale!)
         foot_counts = infer_cadence_footsteps(
@@ -1280,6 +1306,7 @@ def load_counterstrike1k_match_parquets(
                 smoke_intervals=r_smokes_1k,
                 he_intervals=r_he_1k,
                 kill_events=r_kills_1k,
+                utility_thrown=utility_thrown,
                 roster_ids=roster_tuple,
                 dataset_revision=dataset_revision,
                 series_id=series_id,

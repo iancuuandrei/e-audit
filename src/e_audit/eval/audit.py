@@ -34,10 +34,18 @@ from e_audit.eval.copula_evalues import (
 )
 from e_audit.models.action_nuisance import (
     CleanActionNuisanceNet,
+    build_clearing_interaction_matrix,
     build_readiness_interaction_matrix,
+    build_rotation_interaction_matrices,
+    build_utility_interaction_matrix,
     build_world_aim_interaction_matrix,
 )
-from e_audit.models.enemy_world import READINESS_DIST_BINS, EnemyWorldNet
+from e_audit.models.enemy_world import (
+    CLEARING_THREAT_BINS,
+    MACRO_ROTATION_SECTORS,
+    READINESS_DIST_BINS,
+    EnemyWorldNet,
+)
 from e_audit.native.accel import occluded_align_scores_native
 from e_audit.physics.acoustics import AcousticCue, AcousticObservationModel
 from e_audit.physics.maps import MapContext
@@ -64,6 +72,14 @@ class PlayerRoundAuditSummary:
     ecrt_round_evalue: float
     ecrt_inconsistent: bool
     occluded_steps: int
+    copula_rotation_evalue: float = 1.0
+    copula_rotation_toward_evalue: float = 1.0
+    copula_rotation_avoid_evalue: float = 1.0
+    copula_clearing_evalue: float = 1.0
+    copula_utility_evalue: float = 1.0
+    num_rotation_decisions: int = 0
+    num_clearing_decisions: int = 0
+    num_utility_decisions: int = 0
     channel_evalues: dict[str, float] = field(default_factory=dict)
 
 
@@ -258,6 +274,15 @@ def infer_round_nuisance_priors(
         out["q_dist"] = (
             torch.softmax(w_out["tactical_dist_logits"][0], dim=-1).cpu().numpy().astype(np.float64)
         )
+        out["q_macro_sector"] = (
+            torch.softmax(w_out["macro_sector_logits"][0], dim=-1).cpu().numpy().astype(np.float64)
+        )
+        out["q_clearing_threat"] = (
+            torch.softmax(w_out["clearing_threat_logits"][0], dim=-1)
+            .cpu()
+            .numpy()
+            .astype(np.float64)
+        )
 
     if action_model is not None:
         action_model.eval()
@@ -265,6 +290,15 @@ def infer_round_nuisance_priors(
         out["p_aim"] = torch.exp(a_out["aim_log_probs"][0]).cpu().numpy().astype(np.float64)
         out["p_readiness"] = (
             torch.exp(a_out["readiness_log_probs"][0]).cpu().numpy().astype(np.float64)
+        )
+        out["p_rotation"] = (
+            torch.exp(a_out["rotation_log_probs"][0]).cpu().numpy().astype(np.float64)
+        )
+        out["p_clearing"] = (
+            torch.exp(a_out["clearing_log_probs"][0]).cpu().numpy().astype(np.float64)
+        )
+        out["p_utility"] = (
+            torch.exp(a_out["utility_log_probs"][0]).cpu().numpy().astype(np.float64)
         )
     return out
 
@@ -298,6 +332,11 @@ def audit_round_path_a(
     q_sector_prior: NDArray[np.float64] | None = None,
     p_readiness_prior: NDArray[np.float64] | None = None,
     q_dist_prior: NDArray[np.float64] | None = None,
+    p_rotation_prior: NDArray[np.float64] | None = None,
+    q_macro_sector_prior: NDArray[np.float64] | None = None,
+    p_clearing_prior: NDArray[np.float64] | None = None,
+    q_clearing_threat_prior: NDArray[np.float64] | None = None,
+    p_utility_prior: NDArray[np.float64] | None = None,
     run_ffbs_ecrt_comparator: bool = True,
     team_union: bool = True,
     device: str | torch.device = "cpu",
@@ -351,10 +390,20 @@ def audit_round_path_a(
             q_sector_prior = inferred["q_sector"]
         if q_dist_prior is None and "q_dist" in inferred:
             q_dist_prior = inferred["q_dist"]
+        if q_macro_sector_prior is None and "q_macro_sector" in inferred:
+            q_macro_sector_prior = inferred["q_macro_sector"]
+        if q_clearing_threat_prior is None and "q_clearing_threat" in inferred:
+            q_clearing_threat_prior = inferred["q_clearing_threat"]
         if p_aim_prior is None and "p_aim" in inferred:
             p_aim_prior = inferred["p_aim"]
         if p_readiness_prior is None and "p_readiness" in inferred:
             p_readiness_prior = inferred["p_readiness"]
+        if p_rotation_prior is None and "p_rotation" in inferred:
+            p_rotation_prior = inferred["p_rotation"]
+        if p_clearing_prior is None and "p_clearing" in inferred:
+            p_clearing_prior = inferred["p_clearing"]
+        if p_utility_prior is None and "p_utility" in inferred:
+            p_utility_prior = inferred["p_utility"]
 
     # Optional exploratory FFBS E-CRT comparator (explicitly surfaces ALL inconsistent enemies!)
     enemy_cf_xyz: dict[int, NDArray[np.float32]] = {}
@@ -408,9 +457,14 @@ def audit_round_path_a(
 
     j_bins = max(4, cfg.num_action_bins)
     d_bins = READINESS_DIST_BINS
+    r_bins = max(4, getattr(cfg, "num_rotation_bins", MACRO_ROTATION_SECTORS))
+    c_bins = CLEARING_THREAT_BINS
     g_aim = build_world_aim_interaction_matrix(j_bins)
     g_rdy = build_readiness_interaction_matrix(d_bins)
-    w_aim = float(cfg.channel_aim_weight)
+    g_rot_toward, g_rot_avoid = build_rotation_interaction_matrices(r_bins)
+    g_clr = build_clearing_interaction_matrix()
+    g_utl = build_utility_interaction_matrix(j_bins)
+    w_aim, w_rdy, w_rot, w_clr, w_utl = cfg.channel_weights_tuple
     any_inconsistent_round = any(enemy_inconsistent.values())
 
     summaries: list[PlayerRoundAuditSummary] = []
@@ -429,8 +483,12 @@ def audit_round_path_a(
             views.enemy_alive,
             occluded_5,
             player_valid_bits=views.player_valid_bits[:, k_idx],
+            player_vel_xyz=views.player_vel_xyz[:, k_idx],
+            player_utility_thrown=views.player_utility_thrown[:, k_idx],
             num_action_bins=j_bins,
             num_dist_bins=d_bins,
+            num_rotation_bins=r_bins,
+            num_clearing_threat_bins=c_bins,
         )
 
         # Channel 0: World-Frame Aim Sector with FIXED EX-ANTE BUDGET (E_0 == 1 exactly!)
@@ -480,8 +538,92 @@ def audit_round_path_a(
         else:
             rdy_e = 1.0
 
-        # FIXED ex-ante channel weights (NO data-dependent `if n_rdy > 0` branching!)
-        combined_e = w_aim * aim_e + (1.0 - w_aim) * rdy_e
+        # Channel 2: Macro Movement/Rotation (0.65 toward + 0.35 avoid; E_0 == 1 exactly!)
+        n_rot = int(dec.rotation_step_indices.shape[0])
+        if n_rot > 0:
+            p_rot_d = _select_player_prior(
+                p_rotation_prior, dec.rotation_step_indices, k_idx, 1 + r_bins
+            )
+            q_mac_d = _select_player_prior(
+                q_macro_sector_prior, dec.rotation_step_indices, k_idx, r_bins
+            )
+            e_rot_t, err_rt = copula_decision_evalue(
+                dec.rotation_action_bins,
+                dec.rotation_enemy_bins,
+                g_rot_toward,
+                p_rot_d,
+                q_mac_d,
+                bet_lambda=cfg.default_bet_lambda,
+                max_iters=cfg.sinkhorn_iters,
+                tol=cfg.sinkhorn_tol,
+            )
+            e_rot_a, err_ra = copula_decision_evalue(
+                dec.rotation_action_bins,
+                dec.rotation_enemy_bins,
+                g_rot_avoid,
+                p_rot_d,
+                q_mac_d,
+                bet_lambda=cfg.default_bet_lambda,
+                max_iters=cfg.sinkhorn_iters,
+                tol=cfg.sinkhorn_tol,
+            )
+            rot_toward_e = fixed_budget_round_evalue(e_rot_t, budget=cfg.rotation_decision_budget)
+            rot_avoid_e = fixed_budget_round_evalue(e_rot_a, budget=cfg.rotation_decision_budget)
+            rot_e = 0.65 * rot_toward_e + 0.35 * rot_avoid_e
+            max_err = max(max_err, float(np.max(err_rt)), float(np.max(err_ra)))
+        else:
+            rot_toward_e = 1.0
+            rot_avoid_e = 1.0
+            rot_e = 1.0
+
+        # Channel 3: Corner-Clearing Posture vs Hidden Zone Occupancy (E_0 == 1 exactly!)
+        n_clr = int(dec.clearing_step_indices.shape[0])
+        if n_clr > 0:
+            p_clr_d = _select_player_prior(p_clearing_prior, dec.clearing_step_indices, k_idx, 3)
+            q_clr_d = _select_player_prior(
+                q_clearing_threat_prior, dec.clearing_step_indices, k_idx, c_bins
+            )
+            e_clr, err_clr = copula_decision_evalue(
+                dec.clearing_action_bins,
+                dec.clearing_enemy_bins,
+                g_clr,
+                p_clr_d,
+                q_clr_d,
+                bet_lambda=cfg.default_bet_lambda,
+                max_iters=cfg.sinkhorn_iters,
+                tol=cfg.sinkhorn_tol,
+            )
+            clr_e = fixed_budget_round_evalue(e_clr, budget=cfg.clearing_decision_budget)
+            max_err = max(max_err, float(np.max(err_clr)))
+        else:
+            clr_e = 1.0
+
+        # Channel 4: Utility Commitment (Grenade Throws Toward Hidden Enemies; E_0 == 1!)
+        n_utl = int(dec.utility_step_indices.shape[0])
+        if n_utl > 0:
+            p_utl_d = _select_player_prior(
+                p_utility_prior, dec.utility_step_indices, k_idx, 1 + j_bins
+            )
+            q_utl_d = _select_player_prior(q_sector_prior, dec.utility_step_indices, k_idx, j_bins)
+            e_utl, err_utl = copula_decision_evalue(
+                dec.utility_action_bins,
+                dec.utility_enemy_bins,
+                g_utl,
+                p_utl_d,
+                q_utl_d,
+                bet_lambda=cfg.default_bet_lambda,
+                max_iters=cfg.sinkhorn_iters,
+                tol=cfg.sinkhorn_tol,
+            )
+            utl_e = fixed_budget_round_evalue(e_utl, budget=cfg.utility_decision_budget)
+            max_err = max(max_err, float(np.max(err_utl)))
+        else:
+            utl_e = 1.0
+
+        # FIXED ex-ante 5-channel weights (NO data-dependent branching!)
+        combined_e = (
+            w_aim * aim_e + w_rdy * rdy_e + w_rot * rot_e + w_clr * clr_e + w_utl * utl_e
+        )
 
         # Exploratory matched-discretization E-CRT comparator (surfaces ALL inconsistencies!)
         ecrt_es: list[float] = []
@@ -533,9 +675,22 @@ def audit_round_path_a(
                 ecrt_round_evalue=ecrt_mean,
                 ecrt_inconsistent=any_inconsistent_round,
                 occluded_steps=total_occ,
+                copula_rotation_evalue=rot_e,
+                copula_rotation_toward_evalue=rot_toward_e,
+                copula_rotation_avoid_evalue=rot_avoid_e,
+                copula_clearing_evalue=clr_e,
+                copula_utility_evalue=utl_e,
+                num_rotation_decisions=n_rot,
+                num_clearing_decisions=n_clr,
+                num_utility_decisions=n_utl,
                 channel_evalues={
                     "copula_aim_sector": aim_e,
                     "copula_readiness_hazard": rdy_e,
+                    "copula_macro_rotation": rot_e,
+                    "copula_macro_rotation_toward": rot_toward_e,
+                    "copula_macro_rotation_avoid": rot_avoid_e,
+                    "copula_corner_clearing": clr_e,
+                    "copula_utility_commit": utl_e,
                     "ecrt_quantized_aim": ecrt_mean,
                 },
             )

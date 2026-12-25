@@ -1,9 +1,12 @@
 """Clean Action Nuisance Predictor `p_hat(A_{t,k} | F_{t-})` & Pro -> MM Hierarchical Adaptation.
 
-Predicts per-player legitimate action distributions conditioned on strictly pre-decision (`<= t-1`)
-legal history AND map/sighting static node features (zero audited yaw leakage!):
+Predicts per-player legitimate 5-channel action distributions conditioned on strictly pre-decision
+(`<= t-1`) legal history AND map/sighting static node features (zero audited yaw leakage!):
   1. World-frame aim compass sector (`J = 12` contiguous 30-deg sectors)
   2. Readiness transition (`2` bins: stayed vulnerable vs switched to firearm)
+  3. Macro movement/rotation (`1 + R = 9` bins: stationary + 8 velocity compass sectors)
+  4. Corner-clearing posture (`3` bins: careless/unarmed, forward W-key, active off-axis clearing)
+  5. Utility throw commitment (`1 + J = 13` bins: no-throw + 12 grenade throw compass sectors)
 """
 
 from __future__ import annotations
@@ -73,6 +76,21 @@ class CleanActionNuisanceNet(nn.Module):
             nn.GELU(),
             nn.Linear(d // 2, 2),
         )
+        self.rotation_action_head = nn.Sequential(
+            nn.Linear(d * 3, d),
+            nn.GELU(),
+            nn.Linear(d, 1 + cfg.num_rotation_bins),
+        )
+        self.clearing_action_head = nn.Sequential(
+            nn.Linear(d * 3, d // 2),
+            nn.GELU(),
+            nn.Linear(d // 2, 3),
+        )
+        self.utility_action_head = nn.Sequential(
+            nn.Linear(d * 3, d),
+            nn.GELU(),
+            nn.Linear(d, 1 + cfg.num_action_bins),
+        )
         self.log_temperature = nn.Parameter(torch.zeros(1))
 
     def forward(
@@ -124,6 +142,15 @@ class CleanActionNuisanceNet(nn.Module):
         return {
             "aim_log_probs": F.log_softmax(self.aim_action_head(pair).float() / temp, dim=-1),
             "readiness_log_probs": F.log_softmax(self.readiness_head(pair).float() / temp, dim=-1),
+            "rotation_log_probs": F.log_softmax(
+                self.rotation_action_head(pair).float() / temp, dim=-1
+            ),
+            "clearing_log_probs": F.log_softmax(
+                self.clearing_action_head(pair).float() / temp, dim=-1
+            ),
+            "utility_log_probs": F.log_softmax(
+                self.utility_action_head(pair).float() / temp, dim=-1
+            ),
         }
 
 
@@ -206,6 +233,67 @@ def build_readiness_interaction_matrix(
     g = np.ones((2, l_d), dtype=np.float64)
     g[0, :] = 1.0 + float(contrast) * frac
     g[1, :] = 1.0 + float(contrast) * (1.0 - frac)
+    return g
+
+
+def build_rotation_interaction_matrices(
+    num_sectors: int = 8,
+    *,
+    sharpness_bins: float = 0.65,
+    contrast: float = 10.0,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Return `(G_toward, G_avoid)` positive `(1 + R) x R` tables for macro radar rotations.
+
+    - Row 0 (stationary) is neutral `1.0`.
+    - `G_toward` peaks when player velocity aligns with hidden enemy mass centroid (CT rotate /
+      hunt). `G_avoid` peaks when velocity moves opposite to hidden enemy cluster (T dodging stack).
+    """
+    r = max(4, int(num_sectors))
+    idx = np.arange(r, dtype=np.float64)
+    diff = np.abs(idx[:, None] - idx[None, :])
+    cyc = np.minimum(diff, float(r) - diff)
+    opp_diff = np.abs(idx[:, None] - ((idx[None, :] + 0.5 * float(r)) % float(r)))
+    opp_cyc = np.minimum(opp_diff, float(r) - opp_diff)
+    sig = max(float(sharpness_bins), 0.25)
+
+    g_toward = np.ones((1 + r, r), dtype=np.float64)
+    g_toward[1:, :] = 1.0 + float(contrast) * np.exp(-0.5 * (cyc / sig) ** 2)
+    g_avoid = np.ones((1 + r, r), dtype=np.float64)
+    g_avoid[1:, :] = 1.0 + float(contrast) * np.exp(-0.5 * (opp_cyc / sig) ** 2)
+    return g_toward, g_avoid
+
+
+def build_clearing_interaction_matrix(*, contrast: float = 10.0) -> NDArray[np.float64]:
+    """Positive `3 x 4` corner-clearing interaction table (`[careless, fwd, clear] x [threat]`).
+
+    Peaks when a player runs careless/unarmed ONLY in empty zones (`x=3`) AND switches to active
+    off-axis corner-clearing ONLY when a hidden enemy lurks in ambush/close range (`x=0, 1`).
+    """
+    c = max(0.5, float(contrast))
+    return np.array(
+        [
+            [1.0, 1.0 + 0.08 * c, 1.0 + 0.30 * c, 1.0 + 0.90 * c],  # careless/unarmed in empty zone
+            [1.5, 1.5, 1.5, 1.5],  # neutral forward rifle W-key
+            [1.0 + 1.00 * c, 1.0 + 0.50 * c, 1.0 + 0.10 * c, 1.0],  # active clearing near ambush
+        ],
+        dtype=np.float64,
+    )
+
+
+def build_utility_interaction_matrix(
+    num_sectors: int = 12,
+    *,
+    sharpness_bins: float = 0.85,
+    contrast: float = 10.0,
+) -> NDArray[np.float64]:
+    """Positive `(1 + J) x J` interaction table for grenade throws toward hidden enemies."""
+    n = max(4, int(num_sectors))
+    idx = np.arange(n, dtype=np.float64)
+    diff = np.abs(idx[:, None] - idx[None, :])
+    cyc = np.minimum(diff, float(n) - diff)
+    sig = max(float(sharpness_bins), 0.25)
+    g = np.ones((1 + n, n), dtype=np.float64)
+    g[1:, :] = 1.0 + float(contrast) * np.exp(-0.5 * (cyc / sig) ** 2)
     return g
 
 

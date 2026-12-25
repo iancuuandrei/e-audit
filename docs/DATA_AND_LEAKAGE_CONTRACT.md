@@ -24,9 +24,12 @@
    - Live-round FSM (`extract_live_round_window`) strips warmup, freeze time, post-round ticks, and phantom end-of-match rounds; kills, smokes, and HE events are filtered strictly to the live window.
    - Events bin strictly over $(t_{k-1}, t_k]$, and smoke expiry deactivation is strictly causal (`default_t1 == max_t1 >= t1`).
    - `ObservationBatch` at step $t$ contains strictly `<= t - 1` team state (with zero audited player yaw/pitch), `<= t - 1` sightings, `<= t - 1` anonymous stochastic acoustic cues, and `<= t - 1` decision eligibility (`player_alive[t-1]`, `enemy_alive[t-1] & occluded[t-1]`). Perturbing `yaw[t]`, `pitch[t]`, or future truth leaves `ObservationBatch[:t+1]` bit-for-bit identical even after recomputing `compute_team_visibility_mask` and `_collect_listener_cues`.
-4. **No Selection Bias on $A_t$ or $X_t$:**
-   - Channel 0 (World-Frame Aim Compass) partitions $[0^\circ, 360^\circ)$ into 12 contiguous $30^\circ$ sectors with zero `HOLD` blindspot and zero eligibility dependence on current aim.
-   - Channel 1 (Readiness Transition) requires valid weapon observation (`VALID_WEAPON`) and pre-vulnerable state strictly at $t - 1$, never inspecting whether a switch occurred at $t$.
+4. **No Selection Bias on $A_t$ or $X_t$ (All 5 Channels):**
+   - Channel 0 (`aim`): 12 contiguous $30^\circ$ world-compass sectors with zero `HOLD` blindspot and zero eligibility dependence on current aim.
+   - Channel 1 (`readiness`): requires valid weapon observation (`VALID_WEAPON`) and pre-vulnerable state strictly at $t - 1$.
+   - Channel 2 (`rotation`): eligible strictly on `VALID_POS | VALID_VEL` at $t - 1$; compares velocity heading at $t$ against the centroid of all $\mathcal{F}_{t-}$-occluded enemies without multi-step lookahead.
+   - Channel 3 (`clearing`): eligible strictly on moving state (`speed_xy[t - 1] >= 50 HU/s`, `VALID_WEAPON`) at $t - 1$; compares moving posture at $t$ against hidden proximity/ambush threat relative to fixed `(p_xyz[t - 1], vel_heading[t - 1])`.
+   - Channel 4 (`utility`): eligible strictly on holding a grenade (`weapon_class[t - 1] == WEAPON_CLASS_GRENADE`) at $t - 1$; scores causal `(t_{k-1}, t_k]` grenade `weapon_fire` throw direction at $t$ (uniformly parsed in both `CS-1K/10K` and `CS2CD` without contaminating `firearm_fired`).
 5. **Full-Manifest Split Freeze & Per-Shard Tamper Protection:**
    - `prepare_shards.py` computes and freezes the full series-disjoint split table (`frozen_pro_splits.json`) over the ENTIRE release manifest *before* subsetting to locally downloaded matches or applying `--max-matches`, guaranteeing identical partition assignment regardless of partial preparation.
    - Every shard entry stores POSIX forward-slash `shard_relpath`, `series_id`, `domain` (`pro`/`mm`), and per-file `shard_sha256`. Final manifests are marked `"status": "complete"` (in-progress flushes are rejected by trainers/evaluators).

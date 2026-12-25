@@ -100,13 +100,21 @@ def _extract_shard_targets(
     *,
     num_action_bins: int,
     num_dist_bins: int,
+    num_rotation_bins: int = 8,
+    num_clearing_threat_bins: int = 4,
 ) -> dict[str, torch.Tensor]:
-    """Build per-player `(T, 5)` aim/sector/readiness/dist target tensors (-100 if ineligible)."""
+    """Build per-player `(T, 5)` 5-channel target tensors (-100 if ineligible)."""
     p_xyz = shard["player_xyz"].numpy()
     p_yaw = shard["player_yaw_deg"].numpy()
+    p_vel = shard["player_vel_xyz"].numpy()
     p_al = shard["player_alive"].numpy()
     p_wc = shard["player_weapon_class"].numpy()
     p_rel = shard["player_reloading"].numpy()
+    p_utl = (
+        shard["player_utility_thrown"].numpy()
+        if "player_utility_thrown" in shard
+        else np.zeros_like(p_rel, dtype=np.bool_)
+    )
     p_vb = shard["player_valid_bits"].numpy().astype(np.uint32)
     e_xyz = shard["enemy_xyz"].numpy()
     e_al = shard["enemy_alive"].numpy()
@@ -117,6 +125,12 @@ def _extract_shard_targets(
     aim_sec = np.full((steps, 5), -100, dtype=np.int64)
     rdy_act = np.full((steps, 5), -100, dtype=np.int64)
     rdy_dst = np.full((steps, 5), -100, dtype=np.int64)
+    rot_act = np.full((steps, 5), -100, dtype=np.int64)
+    rot_sec = np.full((steps, 5), -100, dtype=np.int64)
+    clr_act = np.full((steps, 5), -100, dtype=np.int64)
+    clr_thr = np.full((steps, 5), -100, dtype=np.int64)
+    utl_act = np.full((steps, 5), -100, dtype=np.int64)
+    utl_sec = np.full((steps, 5), -100, dtype=np.int64)
 
     for k in range(5):
         dec = extract_prospective_decisions(
@@ -129,8 +143,12 @@ def _extract_shard_targets(
             e_al,
             occ,
             player_valid_bits=p_vb[:, k],
+            player_vel_xyz=p_vel[:, k],
+            player_utility_thrown=p_utl[:, k],
             num_action_bins=num_action_bins,
             num_dist_bins=num_dist_bins,
+            num_rotation_bins=num_rotation_bins,
+            num_clearing_threat_bins=num_clearing_threat_bins,
         )
         if dec.aim_step_indices.size > 0:
             aim_act[dec.aim_step_indices, k] = dec.aim_action_bins
@@ -138,12 +156,27 @@ def _extract_shard_targets(
         if dec.readiness_step_indices.size > 0:
             rdy_act[dec.readiness_step_indices, k] = dec.readiness_action_bins
             rdy_dst[dec.readiness_step_indices, k] = dec.readiness_enemy_bins
+        if dec.rotation_step_indices.size > 0:
+            rot_act[dec.rotation_step_indices, k] = dec.rotation_action_bins
+            rot_sec[dec.rotation_step_indices, k] = dec.rotation_enemy_bins
+        if dec.clearing_step_indices.size > 0:
+            clr_act[dec.clearing_step_indices, k] = dec.clearing_action_bins
+            clr_thr[dec.clearing_step_indices, k] = dec.clearing_enemy_bins
+        if dec.utility_step_indices.size > 0:
+            utl_act[dec.utility_step_indices, k] = dec.utility_action_bins
+            utl_sec[dec.utility_step_indices, k] = dec.utility_enemy_bins
 
     return {
         "aim_act": torch.from_numpy(aim_act),
         "aim_sec": torch.from_numpy(aim_sec),
         "rdy_act": torch.from_numpy(rdy_act),
         "rdy_dst": torch.from_numpy(rdy_dst),
+        "rot_act": torch.from_numpy(rot_act),
+        "rot_sec": torch.from_numpy(rot_sec),
+        "clr_act": torch.from_numpy(clr_act),
+        "clr_thr": torch.from_numpy(clr_thr),
+        "utl_act": torch.from_numpy(utl_act),
+        "utl_sec": torch.from_numpy(utl_sec),
     }
 
 
@@ -201,6 +234,22 @@ def _select_stratified_val_entries(
     return out
 
 
+def _masked_ce(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    if bool((target >= 0).any()):
+        return F.cross_entropy(
+            logits.reshape(-1, logits.shape[-1]), target.reshape(-1), ignore_index=-100
+        )
+    return logits.sum() * 0.0
+
+
+def _masked_nll(log_probs: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    if bool((target >= 0).any()):
+        return F.nll_loss(
+            log_probs.reshape(-1, log_probs.shape[-1]), target.reshape(-1), ignore_index=-100
+        )
+    return log_probs.sum() * 0.0
+
+
 def _compute_joint_losses(
     world_model: EnemyWorldNet,
     action_model: CleanActionNuisanceNet,
@@ -218,10 +267,7 @@ def _compute_joint_losses(
     sia: torch.Tensor,
     en_areas: torch.Tensor,
     en_alive: torch.Tensor,
-    aim_act_y: torch.Tensor,
-    aim_sec_y: torch.Tensor,
-    rdy_act_y: torch.Tensor,
-    rdy_dst_y: torch.Tensor,
+    targets_dev: dict[str, torch.Tensor],
 ) -> tuple[torch.Tensor, dict[str, float]]:
     w_out = world_model(
         node_feat=nf,
@@ -265,35 +311,16 @@ def _compute_joint_losses(
         / n_alive_steps
     )
 
-    sec_logits = w_out["tactical_sector_logits"]
-    dst_logits = w_out["tactical_dist_logits"]
-    l_sec = (
-        F.cross_entropy(
-            sec_logits.reshape(-1, sec_logits.shape[-1]), aim_sec_y.reshape(-1), ignore_index=-100
-        )
-        if bool((aim_sec_y >= 0).any())
-        else sec_logits.sum() * 0.0
-    )
-    l_dst = (
-        F.cross_entropy(
-            dst_logits.reshape(-1, dst_logits.shape[-1]), rdy_dst_y.reshape(-1), ignore_index=-100
-        )
-        if bool((rdy_dst_y >= 0).any())
-        else dst_logits.sum() * 0.0
-    )
+    l_sec = _masked_ce(w_out["tactical_sector_logits"], targets_dev["aim_sec"])
+    l_dst = _masked_ce(w_out["tactical_dist_logits"], targets_dev["rdy_dst"])
+    l_rot_q = _masked_ce(w_out["macro_sector_logits"], targets_dev["rot_sec"])
+    l_clr_q = _masked_ce(w_out["clearing_threat_logits"], targets_dev["clr_thr"])
 
-    aim_lp = a_out["aim_log_probs"]
-    rdy_lp = a_out["readiness_log_probs"]
-    l_aim = (
-        F.nll_loss(aim_lp.reshape(-1, aim_lp.shape[-1]), aim_act_y.reshape(-1), ignore_index=-100)
-        if bool((aim_act_y >= 0).any())
-        else aim_lp.sum() * 0.0
-    )
-    l_rdy = (
-        F.nll_loss(rdy_lp.reshape(-1, rdy_lp.shape[-1]), rdy_act_y.reshape(-1), ignore_index=-100)
-        if bool((rdy_act_y >= 0).any())
-        else rdy_lp.sum() * 0.0
-    )
+    l_aim = _masked_nll(a_out["aim_log_probs"], targets_dev["aim_act"])
+    l_rdy = _masked_nll(a_out["readiness_log_probs"], targets_dev["rdy_act"])
+    l_rot_p = _masked_nll(a_out["rotation_log_probs"], targets_dev["rot_act"])
+    l_clr_p = _masked_nll(a_out["clearing_log_probs"], targets_dev["clr_act"])
+    l_utl_p = _masked_nll(a_out["utility_log_probs"], targets_dev["utl_act"])
 
     # Distinct horizon-conditioned JEPA predictors for h in (1, 2, 4) (fixes GPT R2 P2!)
     l_jepa = crf_nll * 0.0
@@ -316,9 +343,14 @@ def _compute_joint_losses(
     total = (
         crf_nll
         + l_sec
-        + 0.5 * l_dst
+        + 0.4 * l_dst
+        + 0.6 * l_rot_q
+        + 0.4 * l_clr_q
         + l_aim
-        + 0.5 * l_rdy
+        + 0.4 * l_rdy
+        + 0.6 * l_rot_p
+        + 0.4 * l_clr_p
+        + 0.35 * l_utl_p
         + cfg.jepa_aux_weight * l_jepa
         + cfg.sigreg_weight * l_sigreg
     )
@@ -326,7 +358,12 @@ def _compute_joint_losses(
         "loss": float(total.detach().item()),
         "crf_nll": float(crf_nll.detach().item()),
         "q_sec_nll": float(l_sec.detach().item()),
+        "q_rot_nll": float(l_rot_q.detach().item()),
+        "q_clr_nll": float(l_clr_q.detach().item()),
         "p_aim_nll": float(l_aim.detach().item()),
+        "p_rot_nll": float(l_rot_p.detach().item()),
+        "p_clr_nll": float(l_clr_p.detach().item()),
+        "p_utl_nll": float(l_utl_p.detach().item()),
         "jepa_mse": float(l_jepa.detach().item()),
         "sigreg": float(l_sigreg.detach().item()),
     }
@@ -357,7 +394,11 @@ def _evaluate_validation_entries(
         "val_loss": [],
         "val_crf_nll": [],
         "val_q_sec_nll": [],
+        "val_q_rot_nll": [],
         "val_p_aim_nll": [],
+        "val_p_rot_nll": [],
+        "val_p_clr_nll": [],
+        "val_p_utl_nll": [],
     }
     try:
         for entry in selected:
@@ -367,8 +408,13 @@ def _evaluate_validation_entries(
                 expected_split=str(entry.get("split", "")),
             )
             targets = _extract_shard_targets(
-                shard, num_action_bins=cfg.num_action_bins, num_dist_bins=READINESS_DIST_BINS
+                shard,
+                num_action_bins=cfg.num_action_bins,
+                num_dist_bins=READINESS_DIST_BINS,
+                num_rotation_bins=cfg.num_rotation_bins,
+                num_clearing_threat_bins=cfg.num_clearing_threat_bins,
             )
+            targets_dev = {k: v.unsqueeze(0).to(device) for k, v in targets.items()}
             nf, es, ed, ef, mc = get_graph(str(entry["map_name"]))
             _, comps = _compute_joint_losses(
                 world_model,
@@ -387,15 +433,16 @@ def _evaluate_validation_entries(
                 shard["sighting_areas"].unsqueeze(0).to(device),
                 shard["enemy_areas"].unsqueeze(0).to(device),
                 shard["enemy_alive"].unsqueeze(0).to(device),
-                targets["aim_act"].unsqueeze(0).to(device),
-                targets["aim_sec"].unsqueeze(0).to(device),
-                targets["rdy_act"].unsqueeze(0).to(device),
-                targets["rdy_dst"].unsqueeze(0).to(device),
+                targets_dev,
             )
             totals["val_loss"].append(comps["loss"])
             totals["val_crf_nll"].append(comps["crf_nll"])
             totals["val_q_sec_nll"].append(comps["q_sec_nll"])
+            totals["val_q_rot_nll"].append(comps["q_rot_nll"])
             totals["val_p_aim_nll"].append(comps["p_aim_nll"])
+            totals["val_p_rot_nll"].append(comps["p_rot_nll"])
+            totals["val_p_clr_nll"].append(comps["p_clr_nll"])
+            totals["val_p_utl_nll"].append(comps["p_utl_nll"])
     finally:
         world_model.train(was_w_train)
         action_model.train(was_a_train)
@@ -566,7 +613,11 @@ def train_path_a(
                 expected_split="train",
             )
             targets = _extract_shard_targets(
-                shard, num_action_bins=cfg.num_action_bins, num_dist_bins=READINESS_DIST_BINS
+                shard,
+                num_action_bins=cfg.num_action_bins,
+                num_dist_bins=READINESS_DIST_BINS,
+                num_rotation_bins=cfg.num_rotation_bins,
+                num_clearing_threat_bins=cfg.num_clearing_threat_bins,
             )
             nf, es, ed, ef, mc = _get_graph(str(entry["map_name"]))
             tf = shard["team_features"].unsqueeze(0).to(device)
@@ -577,11 +628,7 @@ def train_path_a(
             sia = shard["sighting_areas"].unsqueeze(0).to(device)
             en_areas = shard["enemy_areas"].unsqueeze(0).to(device)
             en_alive = shard["enemy_alive"].unsqueeze(0).to(device)
-
-            aim_act_y = targets["aim_act"].unsqueeze(0).to(device)
-            aim_sec_y = targets["aim_sec"].unsqueeze(0).to(device)
-            rdy_act_y = targets["rdy_act"].unsqueeze(0).to(device)
-            rdy_dst_y = targets["rdy_dst"].unsqueeze(0).to(device)
+            targets_dev = {k: v.unsqueeze(0).to(device) for k, v in targets.items()}
 
             if amp_dtype is not None:
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype):
@@ -602,10 +649,7 @@ def train_path_a(
                         sia,
                         en_areas,
                         en_alive,
-                        aim_act_y,
-                        aim_sec_y,
-                        rdy_act_y,
-                        rdy_dst_y,
+                        targets_dev,
                     )
             else:
                 loss, comps = _compute_joint_losses(
@@ -625,10 +669,7 @@ def train_path_a(
                     sia,
                     en_areas,
                     en_alive,
-                    aim_act_y,
-                    aim_sec_y,
-                    rdy_act_y,
-                    rdy_dst_y,
+                    targets_dev,
                 )
 
             if not bool(torch.isfinite(loss).item()):

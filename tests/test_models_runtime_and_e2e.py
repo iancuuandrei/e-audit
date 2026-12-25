@@ -154,11 +154,23 @@ def test_graph_equivariance_wiring_and_non_zero_gnn_gradients() -> None:
         )
         assert not torch.allclose(out_a["tactical_sector_logits"], out_b["tactical_sector_logits"])
         assert not torch.allclose(out_a["tactical_dist_logits"], out_b["tactical_dist_logits"])
+        assert not torch.allclose(out_a["macro_sector_logits"], out_b["macro_sector_logits"])
+        assert not torch.allclose(out_a["clearing_threat_logits"], out_b["clearing_threat_logits"])
         assert not torch.allclose(out_a["tactical_sector_logits"], out_s2["tactical_sector_logits"])
+        assert not torch.allclose(out_a["macro_sector_logits"], out_s2["macro_sector_logits"])
 
         a1 = am(tf, pf, ac, sa, node_feat=nf_a, observer_areas=oa, sighting_areas=sia1)
         a2 = am(tf, pf, ac, sa, node_feat=nf_a, observer_areas=oa, sighting_areas=sia2)
         assert not torch.allclose(a1["aim_log_probs"], a2["aim_log_probs"])
+        for ch_key in (
+            "aim_log_probs",
+            "readiness_log_probs",
+            "rotation_log_probs",
+            "clearing_log_probs",
+            "utility_log_probs",
+        ):
+            assert ch_key in a1
+            assert torch.allclose(torch.exp(a1[ch_key]).sum(dim=-1), torch.ones(1, 6, 5), atol=1e-5)
 
     # Backprop strictly through tactical heads -> 100% of graph_encoder params get nonzero grad!
     wm.train()
@@ -179,6 +191,8 @@ def test_graph_equivariance_wiring_and_non_zero_gnn_gradients() -> None:
     (
         out_grad["tactical_sector_logits"].square().mean()
         + out_grad["tactical_dist_logits"].square().mean()
+        + out_grad["macro_sector_logits"].square().mean()
+        + out_grad["clearing_threat_logits"].square().mean()
     ).backward()
     for name, p in wm.graph_encoder.named_parameters():
         assert p.grad is not None and float(p.grad.abs().sum().item()) > 0.0, (
@@ -364,7 +378,10 @@ def test_exact_parameter_resume_parity_halftime_eval_and_non_inert_ablations(
     scripts_dir = str(Path("scripts").resolve())
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
-    from evaluate_audit import evaluate_shards, run_experiments_matrix  # type: ignore[import-not-found]
+    from evaluate_audit import (  # type: ignore[import-not-found]
+        evaluate_shards,
+        run_experiments_matrix,
+    )
     from prepare_shards import prepare_synthetic_smoke_shards  # type: ignore[import-not-found]
     from train_world_model import train_path_a  # type: ignore[import-not-found]
 

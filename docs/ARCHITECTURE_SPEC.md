@@ -24,7 +24,7 @@ SeparatedRoundViews (.npz shards + verified split_manifest_sha256 + stable obser
    └──▶ src/e_audit/models/action_nuisance.py (CleanActionNuisanceNet: legal history + areas -> p_hat)
    │
    ▼  src/e_audit/eval/{copula_evalues,audit}.py
-Fixed-Budget Doubly Normalized Copula E-Values (12x12 World-Frame Aim Compass + Readiness Hazard)
+Fixed-Budget 5-Channel Doubly Normalized Copula E-Values (Aim + Readiness + Macro Rotation + Corner-Clearing + Utility)
    + Real Dispatched Comparators: FFBS Model-X E-CRT, Bartlett-PSD Temporal GCM, Empirical Trajectory Bank
    │
    ▼

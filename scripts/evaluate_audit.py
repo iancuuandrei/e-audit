@@ -49,10 +49,13 @@ from e_audit.eval.copula_evalues import (
 )
 from e_audit.models.action_nuisance import (
     CleanActionNuisanceNet,
+    build_clearing_interaction_matrix,
     build_readiness_interaction_matrix,
+    build_rotation_interaction_matrices,
+    build_utility_interaction_matrix,
     build_world_aim_interaction_matrix,
 )
-from e_audit.models.enemy_world import READINESS_DIST_BINS, EnemyWorldNet
+from e_audit.models.enemy_world import CLEARING_THREAT_BINS, READINESS_DIST_BINS, EnemyWorldNet
 from e_audit.physics.maps import MapContext, load_awpy_map_context
 from e_audit.runtime.checkpointing import load_latest_verified_checkpoint
 from e_audit.runtime.resilient_io import atomic_write_json
@@ -278,8 +281,17 @@ def evaluate_shards(
 
     j_bins = max(4, cfg.num_action_bins)
     d_bins = READINESS_DIST_BINS
+    r_bins = max(4, cfg.num_rotation_bins)
+    c_bins = CLEARING_THREAT_BINS
     g_aim = build_world_aim_interaction_matrix(j_bins)
     g_rdy = build_readiness_interaction_matrix(d_bins)
+    g_rot_toward, g_rot_avoid = build_rotation_interaction_matrices(r_bins)
+    g_clr = build_clearing_interaction_matrix()
+    g_utl = build_utility_interaction_matrix(j_bins)
+    w_aim, w_rdy, w_rot, w_clr, w_utl = cfg.channel_weights_tuple
+    ch_weights = np.array(
+        [w_aim, w_rdy, 0.65 * w_rot, 0.35 * w_rot, w_clr, w_utl], dtype=np.float64
+    )
 
     per_split_metrics: dict[str, Any] = {}
     # Strictly separated by (domain, split) so `pro` and `mm` are NEVER pooled in calibration!
@@ -295,8 +307,10 @@ def evaluate_shards(
             continue
 
         # key = (domain, series_id, match_id, account_id) -> list of round tuples
+        # (round_num, aim_e, rdy_e, rot_t_e, rot_a_e, clr_e, utl_e, ecrt_e, gcm_z, bank_e)
         acct_rounds: dict[
-            tuple[str, str, str, str], list[tuple[int, float, float, float, float, float]]
+            tuple[str, str, str, str],
+            list[tuple[int, float, float, float, float, float, float, float, float, float]],
         ] = {}
         max_sinkhorn = 0.0
         ecrt_inconsistent_enemy_runs = 0
@@ -327,6 +341,11 @@ def evaluate_shards(
             q_sec_3d: NDArray[np.float64] | None = None
             p_rdy_3d: NDArray[np.float64] | None = None
             q_dst_3d: NDArray[np.float64] | None = None
+            p_rot_3d: NDArray[np.float64] | None = None
+            q_mac_3d: NDArray[np.float64] | None = None
+            p_clr_3d: NDArray[np.float64] | None = None
+            q_clr_3d: NDArray[np.float64] | None = None
+            p_utl_3d: NDArray[np.float64] | None = None
 
             if (
                 world_model is not None
@@ -380,9 +399,30 @@ def evaluate_shards(
                         .numpy()
                         .astype(np.float64)
                     )
+                    q_mac_3d = (
+                        torch.softmax(wo["macro_sector_logits"][0], dim=-1)
+                        .cpu()
+                        .numpy()
+                        .astype(np.float64)
+                    )
+                    q_clr_3d = (
+                        torch.softmax(wo["clearing_threat_logits"][0], dim=-1)
+                        .cpu()
+                        .numpy()
+                        .astype(np.float64)
+                    )
                     p_aim_3d = torch.exp(ao["aim_log_probs"][0]).cpu().numpy().astype(np.float64)
                     p_rdy_3d = (
                         torch.exp(ao["readiness_log_probs"][0]).cpu().numpy().astype(np.float64)
+                    )
+                    p_rot_3d = (
+                        torch.exp(ao["rotation_log_probs"][0]).cpu().numpy().astype(np.float64)
+                    )
+                    p_clr_3d = (
+                        torch.exp(ao["clearing_log_probs"][0]).cpu().numpy().astype(np.float64)
+                    )
+                    p_utl_3d = (
+                        torch.exp(ao["utility_log_probs"][0]).cpu().numpy().astype(np.float64)
                     )
                 else:
                     # Teammate-state ablation (B=5): masks out teammate state/area slots j != k
@@ -435,6 +475,20 @@ def evaluate_shards(
                         .numpy()
                         .astype(np.float64)
                     )
+                    q_mac_3d = (
+                        torch.softmax(wo["macro_sector_logits"][idx_k, :, idx_k, :], dim=-1)
+                        .transpose(0, 1)
+                        .cpu()
+                        .numpy()
+                        .astype(np.float64)
+                    )
+                    q_clr_3d = (
+                        torch.softmax(wo["clearing_threat_logits"][idx_k, :, idx_k, :], dim=-1)
+                        .transpose(0, 1)
+                        .cpu()
+                        .numpy()
+                        .astype(np.float64)
+                    )
                     p_aim_3d = (
                         torch.exp(ao["aim_log_probs"][idx_k, :, idx_k, :])
                         .transpose(0, 1)
@@ -449,13 +503,40 @@ def evaluate_shards(
                         .numpy()
                         .astype(np.float64)
                     )
+                    p_rot_3d = (
+                        torch.exp(ao["rotation_log_probs"][idx_k, :, idx_k, :])
+                        .transpose(0, 1)
+                        .cpu()
+                        .numpy()
+                        .astype(np.float64)
+                    )
+                    p_clr_3d = (
+                        torch.exp(ao["clearing_log_probs"][idx_k, :, idx_k, :])
+                        .transpose(0, 1)
+                        .cpu()
+                        .numpy()
+                        .astype(np.float64)
+                    )
+                    p_utl_3d = (
+                        torch.exp(ao["utility_log_probs"][idx_k, :, idx_k, :])
+                        .transpose(0, 1)
+                        .cpu()
+                        .numpy()
+                        .astype(np.float64)
+                    )
 
             p_xyz = sh["player_xyz"].numpy()
             p_yaw = sh["player_yaw_deg"].numpy()
             p_pitch = sh["player_pitch_deg"].numpy()
+            p_vel = sh["player_vel_xyz"].numpy()
             p_al = sh["player_alive"].numpy()
             p_wc = sh["player_weapon_class"].numpy().astype(np.int8)
             p_rel = sh["player_reloading"].numpy()
+            p_utl = (
+                sh["player_utility_thrown"].numpy()
+                if "player_utility_thrown" in sh
+                else np.zeros_like(p_rel, dtype=np.bool_)
+            )
             p_vb = sh["player_valid_bits"].numpy().astype(np.uint32)
             e_xyz = sh["enemy_xyz"].numpy()
             e_al = sh["enemy_alive"].numpy()
@@ -530,12 +611,20 @@ def evaluate_shards(
                     e_al,
                     occ_mask,
                     player_valid_bits=p_vb[:, k],
+                    player_vel_xyz=p_vel[:, k],
+                    player_utility_thrown=p_utl[:, k],
                     num_action_bins=j_bins,
                     num_dist_bins=d_bins,
+                    num_rotation_bins=r_bins,
+                    num_clearing_threat_bins=c_bins,
                 )
 
                 aim_e = 1.0
                 rdy_e = 1.0
+                rot_t_e = 1.0
+                rot_a_e = 1.0
+                clr_e = 1.0
+                utl_e = 1.0
                 gcm_z = 0.0
                 ecrt_e = 1.0
                 bank_e = 1.0
@@ -593,6 +682,92 @@ def evaluate_shards(
                     rdy_e = fixed_budget_round_evalue(er, budget=cfg.readiness_decision_budget)
                     max_sinkhorn = max(max_sinkhorn, float(np.max(errr)))
 
+                n_rot = int(dec.rotation_step_indices.shape[0])
+                if n_rot > 0 and method == "copula_sinkhorn":
+                    p_rt = (
+                        p_rot_3d[dec.rotation_step_indices, k, :]
+                        if p_rot_3d is not None
+                        else np.full((n_rot, 1 + r_bins), 1.0 / float(1 + r_bins), dtype=np.float64)
+                    )
+                    q_mc = (
+                        q_mac_3d[dec.rotation_step_indices, k, :]
+                        if q_mac_3d is not None
+                        else np.full((n_rot, r_bins), 1.0 / float(r_bins), dtype=np.float64)
+                    )
+                    ert, err_rt = copula_decision_evalue(
+                        dec.rotation_action_bins,
+                        dec.rotation_enemy_bins,
+                        np.broadcast_to(g_rot_toward, (n_rot, 1 + r_bins, r_bins)),
+                        p_rt,
+                        q_mc,
+                        bet_lambda=cfg.default_bet_lambda,
+                        max_iters=cfg.sinkhorn_iters,
+                        tol=cfg.sinkhorn_tol,
+                    )
+                    era, err_ra = copula_decision_evalue(
+                        dec.rotation_action_bins,
+                        dec.rotation_enemy_bins,
+                        np.broadcast_to(g_rot_avoid, (n_rot, 1 + r_bins, r_bins)),
+                        p_rt,
+                        q_mc,
+                        bet_lambda=cfg.default_bet_lambda,
+                        max_iters=cfg.sinkhorn_iters,
+                        tol=cfg.sinkhorn_tol,
+                    )
+                    rot_t_e = fixed_budget_round_evalue(ert, budget=cfg.rotation_decision_budget)
+                    rot_a_e = fixed_budget_round_evalue(era, budget=cfg.rotation_decision_budget)
+                    max_sinkhorn = max(max_sinkhorn, float(np.max(err_rt)), float(np.max(err_ra)))
+
+                n_clr = int(dec.clearing_step_indices.shape[0])
+                if n_clr > 0 and method == "copula_sinkhorn":
+                    p_cl = (
+                        p_clr_3d[dec.clearing_step_indices, k, :]
+                        if p_clr_3d is not None
+                        else np.full((n_clr, 3), 1.0 / 3.0, dtype=np.float64)
+                    )
+                    q_cl = (
+                        q_clr_3d[dec.clearing_step_indices, k, :]
+                        if q_clr_3d is not None
+                        else np.full((n_clr, c_bins), 1.0 / float(c_bins), dtype=np.float64)
+                    )
+                    ecl, err_cl = copula_decision_evalue(
+                        dec.clearing_action_bins,
+                        dec.clearing_enemy_bins,
+                        np.broadcast_to(g_clr, (n_clr, 3, c_bins)),
+                        p_cl,
+                        q_cl,
+                        bet_lambda=cfg.default_bet_lambda,
+                        max_iters=cfg.sinkhorn_iters,
+                        tol=cfg.sinkhorn_tol,
+                    )
+                    clr_e = fixed_budget_round_evalue(ecl, budget=cfg.clearing_decision_budget)
+                    max_sinkhorn = max(max_sinkhorn, float(np.max(err_cl)))
+
+                n_utl = int(dec.utility_step_indices.shape[0])
+                if n_utl > 0 and method == "copula_sinkhorn":
+                    p_ut = (
+                        p_utl_3d[dec.utility_step_indices, k, :]
+                        if p_utl_3d is not None
+                        else np.full((n_utl, 1 + j_bins), 1.0 / float(1 + j_bins), dtype=np.float64)
+                    )
+                    q_ut = (
+                        q_sec_3d[dec.utility_step_indices, k, :]
+                        if q_sec_3d is not None
+                        else np.full((n_utl, j_bins), 1.0 / float(j_bins), dtype=np.float64)
+                    )
+                    eut, err_ut = copula_decision_evalue(
+                        dec.utility_action_bins,
+                        dec.utility_enemy_bins,
+                        np.broadcast_to(g_utl, (n_utl, 1 + j_bins, j_bins)),
+                        p_ut,
+                        q_ut,
+                        bet_lambda=cfg.default_bet_lambda,
+                        max_iters=cfg.sinkhorn_iters,
+                        tol=cfg.sinkhorn_tol,
+                    )
+                    utl_e = fixed_budget_round_evalue(eut, budget=cfg.utility_decision_budget)
+                    max_sinkhorn = max(max_sinkhorn, float(np.max(err_ut)))
+
                 if method in ("model_x_ecrt", "empirical_trajectory_bank") and cf_xyz_by_enemy:
                     en_es: list[float] = []
                     for j, (obs_q, cf_q) in cf_xyz_by_enemy.items():
@@ -621,7 +796,7 @@ def evaluate_shards(
                             bank_e = val_e
 
                 acct_rounds.setdefault((domain, series_id, match_id, acct_id), []).append(
-                    (round_num, aim_e, rdy_e, ecrt_e, gcm_z, bank_e)
+                    (round_num, aim_e, rdy_e, rot_t_e, rot_a_e, clr_e, utl_e, ecrt_e, gcm_z, bank_e)
                 )
 
         # Group by domain (`pro` vs `mm`) inside this split so domains are NEVER conflated!
@@ -631,9 +806,13 @@ def evaluate_shards(
             dom_keys = sorted(k for k in acct_rounds if k[0] == dom)
             acct_lw: dict[tuple[str, str], float] = {}
             acct_me: dict[tuple[str, str], float] = {}
+            acct_ch_lw: dict[tuple[str, str], dict[str, float]] = {}
             cluster_map: dict[tuple[str, str], str] = {}
             aim_es_all: list[float] = []
             rdy_es_all: list[float] = []
+            rot_es_all: list[float] = []
+            clr_es_all: list[float] = []
+            utl_es_all: list[float] = []
             gcm_zs_all: list[float] = []
             ecrt_es_all: list[float] = []
             bank_es_all: list[float] = []
@@ -642,28 +821,43 @@ def evaluate_shards(
                 rlist = sorted(acct_rounds[(dom, sid, mid, aid)], key=lambda x: x[0])
                 r_aim = [x[1] for x in rlist]
                 r_rdy = [x[2] for x in rlist]
-                r_ecrt = [x[3] for x in rlist]
-                r_gcm = [x[4] for x in rlist]
-                r_bank = [x[5] for x in rlist]
+                r_rot_t = [x[3] for x in rlist]
+                r_rot_a = [x[4] for x in rlist]
+                r_rot = [0.65 * rt + 0.35 * ra for rt, ra in zip(r_rot_t, r_rot_a, strict=True)]
+                r_clr = [x[5] for x in rlist]
+                r_utl = [x[6] for x in rlist]
+                r_ecrt = [x[7] for x in rlist]
+                r_gcm = [x[8] for x in rlist]
+                r_bank = [x[9] for x in rlist]
                 aim_es_all.extend(r_aim)
                 rdy_es_all.extend(r_rdy)
+                rot_es_all.extend(r_rot)
+                clr_es_all.extend(r_clr)
+                utl_es_all.extend(r_utl)
                 gcm_zs_all.extend(r_gcm)
                 ecrt_es_all.extend(r_ecrt)
                 bank_es_all.extend(r_bank)
 
                 if method == "copula_sinkhorn":
                     port = contemporaneous_portfolio_eprocess(
-                        np.vstack([r_aim, r_rdy]),
-                        channel_weights=np.array(
-                            [cfg.channel_aim_weight, 1.0 - cfg.channel_aim_weight],
-                            dtype=np.float64,
+                        np.vstack([r_aim, r_rdy, r_rot_t, r_rot_a, r_clr, r_utl]),
+                        channel_weights=ch_weights,
+                        channel_names=(
+                            "aim",
+                            "readiness",
+                            "rotation_toward",
+                            "rotation_avoid",
+                            "clearing",
+                            "utility",
                         ),
-                        channel_names=("aim", "readiness"),
                     )
                     lw_val = float(port["portfolio_max_log_wealth"])
+                    acct_ch_lw[(mid, aid)] = dict(port["per_channel_max_log_wealth"])
                     comb_r = [
-                        cfg.channel_aim_weight * a + (1.0 - cfg.channel_aim_weight) * r
-                        for a, r in zip(r_aim, r_rdy, strict=True)
+                        w_aim * a + w_rdy * r + w_rot * ro + w_clr * cl + w_utl * ut
+                        for a, r, ro, cl, ut in zip(
+                            r_aim, r_rdy, r_rot, r_clr, r_utl, strict=True
+                        )
                     ]
                     me_val = match_marginal_mean_evalue(np.asarray(comb_r, dtype=np.float64))
                 elif method == "model_x_ecrt":
@@ -760,6 +954,30 @@ def evaluate_shards(
                 if pos_lw or neg_lw:
                     auroc_lw = _compute_auroc(pos_lw, neg_lw)
                     auroc_me = _compute_auroc(pos_me, neg_me)
+                    per_ch_auroc: dict[str, float | None] = {}
+                    if method == "copula_sinkhorn" and acct_ch_lw:
+                        for ch_name in (
+                            "aim",
+                            "readiness",
+                            "rotation_toward",
+                            "rotation_avoid",
+                            "clearing",
+                            "utility",
+                        ):
+                            ch_pos: list[float] = []
+                            ch_neg: list[float] = []
+                            for (mid_c, aid_c), ch_d in acct_ch_lw.items():
+                                info_c = annotations.get(mid_c)
+                                if info_c is None:
+                                    continue
+                                c_sids_c = {str(x) for x in info_c.get("cheater_steamids", [])}
+                                pl_c = str(info_c.get("partition", ""))
+                                if aid_c in c_sids_c:
+                                    ch_pos.append(float(ch_d.get(ch_name, 0.0)))
+                                elif "no_cheater" in pl_c:
+                                    ch_neg.append(float(ch_d.get(ch_name, 0.0)))
+                            ca = _compute_auroc(ch_pos, ch_neg)
+                            per_ch_auroc[ch_name] = round(ca, 4) if ca is not None else None
                     ann_metrics = {
                         "num_cheater_accounts": len(pos_lw),
                         "num_clean_mm_accounts": len(neg_lw),
@@ -776,6 +994,7 @@ def evaluate_shards(
                         "per_account_auroc_mean_round_e": (
                             round(auroc_me, 4) if auroc_me is not None else None
                         ),
+                        "per_channel_auroc_log_wealth": per_ch_auroc,
                     }
 
             per_domain_report[dom] = {
@@ -786,6 +1005,15 @@ def evaluate_shards(
                 "mean_copula_aim_e": round(float(np.mean(aim_es_all)) if aim_es_all else 1.0, 4),
                 "mean_copula_readiness_e": round(
                     float(np.mean(rdy_es_all)) if rdy_es_all else 1.0, 4
+                ),
+                "mean_copula_rotation_e": round(
+                    float(np.mean(rot_es_all)) if rot_es_all else 1.0, 4
+                ),
+                "mean_copula_clearing_e": round(
+                    float(np.mean(clr_es_all)) if clr_es_all else 1.0, 4
+                ),
+                "mean_copula_utility_e": round(
+                    float(np.mean(utl_es_all)) if utl_es_all else 1.0, 4
                 ),
                 "mean_ecrt_e": round(float(np.mean(ecrt_es_all)) if ecrt_es_all else 1.0, 4),
                 "mean_bank_e": round(float(np.mean(bank_es_all)) if bank_es_all else 1.0, 4),

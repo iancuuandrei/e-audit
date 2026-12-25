@@ -46,6 +46,8 @@ class EAuditConfig:
     num_tactical_plans: int = 4
     num_roles: int = 5
     num_action_bins: int = 12
+    num_rotation_bins: int = 8
+    num_clearing_threat_bins: int = 4
 
     # Optional controlled Server-Native JEPA + SIGReg auxiliary ablation (0.0 = disabled)
     jepa_aux_weight: float = 0.0
@@ -62,7 +64,14 @@ class EAuditConfig:
     default_bet_lambda: float = 0.5
     aim_decision_budget: int = 240
     readiness_decision_budget: int = 64
-    channel_aim_weight: float = 0.85
+    rotation_decision_budget: int = 240
+    clearing_decision_budget: int = 160
+    utility_decision_budget: int = 48
+    channel_aim_weight: float = 0.40
+    channel_readiness_weight: float = 0.10
+    channel_rotation_weight: float = 0.25
+    channel_clearing_weight: float = 0.15
+    channel_utility_weight: float = 0.10
     null_deflation_delta: float = 0.0
 
     # Dataset & leakage hygiene
@@ -89,16 +98,48 @@ class EAuditConfig:
             raise ValueError(f"num_roles must be in [1, 5], got {self.num_roles}")
         if self.num_action_bins < 4:
             raise ValueError(f"num_action_bins must be >= 4, got {self.num_action_bins}")
+        if self.num_rotation_bins < 4:
+            raise ValueError(f"num_rotation_bins must be >= 4, got {self.num_rotation_bins}")
+        if self.num_clearing_threat_bins != 4:
+            raise ValueError(
+                f"num_clearing_threat_bins must be 4, got {self.num_clearing_threat_bins}"
+            )
         if not (0.0 < self.alpha_fpr < 1.0) or not math.isfinite(self.alpha_fpr):
             raise ValueError(f"alpha_fpr must be finite in (0, 1), got {self.alpha_fpr}")
         if not (0.0 <= self.default_bet_lambda <= 1.0):
             raise ValueError(f"default_bet_lambda must be in [0, 1], got {self.default_bet_lambda}")
-        if self.aim_decision_budget < 1 or self.readiness_decision_budget < 1:
+        if (
+            self.aim_decision_budget < 1
+            or self.readiness_decision_budget < 1
+            or self.rotation_decision_budget < 1
+            or self.clearing_decision_budget < 1
+            or self.utility_decision_budget < 1
+        ):
             raise ValueError("Decision budgets must be >= 1")
-        if not (0.0 <= self.channel_aim_weight <= 1.0):
-            raise ValueError("channel_aim_weight must be in [0, 1]")
+        ch_w = (
+            self.channel_aim_weight,
+            self.channel_readiness_weight,
+            self.channel_rotation_weight,
+            self.channel_clearing_weight,
+            self.channel_utility_weight,
+        )
+        if any((not math.isfinite(w)) or w < 0.0 for w in ch_w) or sum(ch_w) <= 0.0:
+            raise ValueError(f"Channel weights must be finite, >= 0, and sum > 0, got {ch_w}")
         if self.jepa_aux_weight < 0.0 or self.sigreg_weight < 0.0:
             raise ValueError("jepa_aux_weight and sigreg_weight must be >= 0")
+
+    @property
+    def channel_weights_tuple(self) -> tuple[float, float, float, float, float]:
+        """Normalized 5-channel weights `(aim, readiness, rotation, clearing, utility)`."""
+        raw = (
+            float(self.channel_aim_weight),
+            float(self.channel_readiness_weight),
+            float(self.channel_rotation_weight),
+            float(self.channel_clearing_weight),
+            float(self.channel_utility_weight),
+        )
+        s = sum(raw)
+        return (raw[0] / s, raw[1] / s, raw[2] / s, raw[3] / s, raw[4] / s)
 
     @property
     def max_reachable_step_dist(self) -> float:
@@ -117,7 +158,14 @@ class EAuditConfig:
             "default_bet_lambda",
             "aim_decision_budget",
             "readiness_decision_budget",
+            "rotation_decision_budget",
+            "clearing_decision_budget",
+            "utility_decision_budget",
             "channel_aim_weight",
+            "channel_readiness_weight",
+            "channel_rotation_weight",
+            "channel_clearing_weight",
+            "channel_utility_weight",
             "null_deflation_delta",
             "num_counterfactuals",
         }
